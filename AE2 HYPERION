@@ -4,13 +4,13 @@
   Hardware: Computer + Adapter <-> ME Interface (also supports ME Controller)
   Features:
     - Adapter + ME Interface priority discovery + auto-reconnect
-    - Multi-API Slot 1 reader: getStackInSlot(1), getInterfaceConfiguration(1),
-      and optional Inventory Controller upgrade fallback across all sides
+    - Robust Interface slot reader: scans all me_interface proxies (getStackInSlot 1..18,
+      getInterfaceConfiguration 1..9) + Inventory Controller fallback across all sides
     - O(1) batch network inventory scan (eliminates N+1 lag)
     - Smart Craft Engine: Priority tiers (HIGH/NORM/LOW), % deficit sorting, CPU reservation,
       min AE energy brownout protection, immediate cancel detection & timeout recovery
     - Non-blocking T2/T3 GPU GUI: background engine never freezes during input/modals
-    - Built-in searchable AE2 Craftables Browser + Interface Slot 1 quick-add
+    - Built-in searchable AE2 Craftables Browser + Interface quick-add
     - Live CPU Monitor tab, Filter tabs (ALL/ACTIVE/LOW/PAUSED/CPUs), Mouse wheel & Keyboard nav
     - Persistent config & database (/home/hyperion_ac.dat)
 ]]
@@ -149,12 +149,13 @@ end
 local function logMsg(txt, lvl)
   lvl = lvl or "INFO"
   local col = C.TEXT
-  if lvl == "OK" then col = C.OK
-  elseif lvl == "WARN" then col = C.WARN
-  elseif lvl == "ERR" then col = C.ERR
-  elseif lvl == "ACC" then col = C.ACCENT
+  local tag = "[INFO]"
+  if lvl == "OK" then col = C.OK; tag = "[OK]  "
+  elseif lvl == "WARN" then col = C.WARN; tag = "[WARN]"
+  elseif lvl == "ERR" then col = C.ERR; tag = "[ERR] "
+  elseif lvl == "ACC" then col = C.ACCENT; tag = "[SYS] "
   end
-  table.insert(logs, { time = os.date("%H:%M:%S"), text = tostring(txt), color = col })
+  table.insert(logs, { tag = tag, text = tostring(txt), color = col })
   if #logs > 8 then table.remove(logs, 1) end
   uiDirty = true
 end
@@ -220,7 +221,7 @@ local function findAE()
       return proxy, "me_interface"
     end
   end
-  -- Priority 2: Any me_* proxy with network API
+  -- Priority 2: Any other me_* proxy (except me_controller)
   for addr, ctype in component.list() do
     if tostring(ctype):find("me_") and ctype ~= "me_controller" then
       local ok, proxy = pcall(component.proxy, addr)
@@ -257,32 +258,50 @@ local function ensureAE()
   end
 end
 
-local function readInterfaceSlot()
-  if not ae then return nil end
-  -- 1. Direct getStackInSlot(1) on me_interface (some OC/AE2 builds)
-  local s = safe(ae.getStackInSlot, 1)
-  if type(s) == "table" and (s.name or s.id) then return s end
+local function isValidStack(s)
+  return type(s) == "table" and (s.name ~= nil or s.id ~= nil)
+end
 
-  -- 2. Standard OC me_interface configuration slot 1..9 (ghost/filter slot in ME Interface GUI)
-  for slot = 1, 9 do
-    local cfgStack = safe(ae.getInterfaceConfiguration, slot)
-    if type(cfgStack) == "table" and (cfgStack.name or cfgStack.id) then
-      return cfgStack
+local function readInterfaceSlot()
+  -- Check all connected me_interface components (handles multiple interfaces cleanly)
+  local interfaces = {}
+  if ae then interfaces[#interfaces + 1] = ae end
+  for addr in component.list("me_interface") do
+    local ok, proxy = pcall(component.proxy, addr)
+    if ok and proxy and proxy ~= ae then
+      interfaces[#interfaces + 1] = proxy
     end
   end
 
-  -- 3. Optional Inventory Controller upgrade in Adapter (checks adjacent sides, slot 1 or 9..17)
-  if component.isAvailable("inventory_controller") then
-    local inv = component.inventory_controller
-    for side = 0, 5 do
-      local st1 = safe(inv.getStackInSlot, side, 1)
-      if type(st1) == "table" and (st1.name or st1.id) then return st1 end
-      for slot = 9, 17 do
-        local st = safe(inv.getStackInSlot, side, slot)
-        if type(st) == "table" and (st.name or st.id) then return st end
+  for _, iface in ipairs(interfaces) do
+    -- 1. Check ME Interface Configuration slots 1..9 (top row / ghost filter slots)
+    if type(iface.getInterfaceConfiguration) == "function" then
+      for slot = 1, 9 do
+        local s = safe(iface.getInterfaceConfiguration, slot)
+        if isValidStack(s) then return s end
+      end
+    end
+
+    -- 2. Check getStackInSlot 1..18 (works on OC builds that expose interface slots directly)
+    if type(iface.getStackInSlot) == "function" then
+      for slot = 1, 18 do
+        local s = safe(iface.getStackInSlot, slot)
+        if isValidStack(s) then return s end
       end
     end
   end
+
+  -- 3. Fallback: Inventory Controller upgrade inside the Adapter (scans all sides & slots 1..18)
+  if component.isAvailable("inventory_controller") then
+    local inv = component.inventory_controller
+    for side = 0, 5 do
+      for slot = 1, 18 do
+        local s = safe(inv.getStackInSlot, side, slot)
+        if isValidStack(s) then return s end
+      end
+    end
+  end
+
   return nil
 end
 
@@ -512,7 +531,6 @@ local function processCraft()
   local usableCpus = #freeCpus - cfg.reserveCpus
   if usableCpus <= 0 then return end
 
-  -- Collect eligible items and sort by Priority (1=HIGH first), then lowest % stock
   local candidates = {}
   for _, it in ipairs(items) do
     if not it.paused and not it.is_waiting and it.current < it.target then
@@ -807,7 +825,7 @@ local function drawLogs()
   for i = 1, math.min(#logs, LOG_H) do
     local l = logs[#logs - math.min(#logs, LOG_H) + i]
     if l then
-      drawText(2, LOG_Y + i, "[" .. l.time .. "] " .. trunc(l.text, W - 14), l.color, C.BG)
+      drawText(2, LOG_Y + i, l.tag .. " " .. trunc(l.text, W - 10), l.color, C.BG)
     end
   end
 end
@@ -959,8 +977,8 @@ end
 local function addFromSlot1()
   if not ensureAE() then return logMsg("AE2 not connected!", "ERR") end
   local stack = readInterfaceSlot()
-  if type(stack) ~= "table" or not (stack.name or stack.id) then
-    return logMsg("Put item in ME Interface config/slot 1!", "ERR")
+  if not isValidStack(stack) then
+    return logMsg("Interface empty (put item in Config/Storage slot)", "ERR")
   end
   local name = stack.name or stack.id
   local dmg = math.floor(tonumber(stack.damage or stack.dmg) or 0)
