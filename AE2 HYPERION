@@ -55,6 +55,7 @@ local cfg = {
 local items = {}
 local logs = {}
 local running = false
+local quitRequested = false
 local activeTab = "ВСЕ"   -- ВСЕ | АКТИВ | МАЛО | ПАУЗА | ЦП
 local sortMode = "ПРИОР"  -- ПРИОР | % | ИМЯ
 local searchQuery = ""
@@ -199,6 +200,8 @@ local function loadData()
         it.is_waiting = false
         it.craft_task = nil
         it.warned = false
+        it.fallbackChecked = false
+        it.qtyDiagLogged = false
         it.nextCheck = 0
       end
     end
@@ -327,6 +330,84 @@ local function stackMatchesItem(s, it)
   return false
 end
 
+local function upgradeItemMeta(it, s)
+  if type(s) ~= "table" then return end
+  local changed = false
+  local sn = s.name or s.id
+  if sn and sn ~= it.name and tostring(sn):find(":", 1, true) and not tostring(it.name):find(":", 1, true) then
+    it.name = sn
+    changed = true
+  end
+  if s.label and s.label ~= "" and it.label == it.name:match(":(.+)$") or it.label == sn then
+    it.label = tostring(s.label)
+    changed = true
+  end
+  if changed then
+    saveData()
+    dirtyList = true
+  end
+end
+
+-------------------- ТОЧЕЧНЫЙ ПОИСК ШАБЛОНА --------------------
+local function findCraftObj(it)
+  if not ae or ae.getCraftables == nil then return nil end
+
+  local filters = {
+    { name = it.name, damage = it.dmg },
+    { id = it.name, dmg = it.dmg },
+  }
+  if it.dmg == 0 then
+    filters[#filters + 1] = { name = it.name }
+    filters[#filters + 1] = { id = it.name }
+  end
+  if it.label and it.label ~= "" then
+    filters[#filters + 1] = { label = it.label }
+  end
+
+  for _, f in ipairs(filters) do
+    local res = safe(ae.getCraftables, f)
+    if type(res) == "table" and res[1] then
+      local c = res[1]
+      if (type(c) == "table" or type(c) == "userdata") and c.request ~= nil then
+        return c
+      end
+    end
+  end
+
+  if it.fallbackChecked then return nil end
+  it.fallbackChecked = true
+
+  if computer.freeMemory() < 131072 then
+    logMsg("Мало ОЗУ для поиска; укажите mod:id (" .. trunc(it.label, 14) .. ")", "WARN")
+    return nil
+  end
+
+  local ok, raw = pcall(ae.getCraftables)
+  if not ok or type(raw) ~= "table" then
+    return nil
+  end
+
+  local found = nil
+  local len = tblLen(raw)
+  if len > 0 then
+    for i = 1, len do
+      local c = raw[i]
+      if (type(c) == "table" or type(c) == "userdata") and c.getItemStack ~= nil then
+        local s = safe(c.getItemStack) or safe(c.getItemStack, c)
+        if stackMatchesItem(s, it) then
+          upgradeItemMeta(it, s)
+          found = c
+          break
+        end
+      end
+      raw[i] = nil
+      if i % 50 == 0 then os.sleep(0) end
+    end
+  end
+
+  return found
+end
+
 local function queryItemQty(it)
   if not ae or not it then return 0 end
   local name = it.name
@@ -368,11 +449,7 @@ local function queryItemQty(it)
           if stackMatchesItem(s, it) then
             qty = qty + math.floor(tonumber(s.size or s.qty or s.count) or 0)
             matched = true
-            local sn = s.name or s.id
-            if sn and sn ~= it.name and tostring(sn):find(":", 1, true) and not tostring(it.name):find(":", 1, true) then
-              it.name = sn
-              saveData()
-            end
+            upgradeItemMeta(it, s)
           end
         end)
         if matched then return qty end
@@ -391,6 +468,11 @@ end
 local function scanOneItem(it)
   if not it or not ae then return end
   local now = computer.uptime()
+
+  if not tostring(it.name):find(":", 1, true) and not it.fallbackChecked then
+    findCraftObj(it)
+  end
+
   local qty = queryItemQty(it)
   local changed = false
 
@@ -433,66 +515,7 @@ local function scanOneItem(it)
   end
 end
 
--------------------- ТОЧЕЧНЫЙ ПОИСК ШАБЛОНА --------------------
-local function findCraftObj(it)
-  if not ae or ae.getCraftables == nil then return nil end
-
-  local filters = {
-    { name = it.name, damage = it.dmg },
-    { id = it.name, dmg = it.dmg },
-  }
-  if it.dmg == 0 then
-    filters[#filters + 1] = { name = it.name }
-    filters[#filters + 1] = { id = it.name }
-  end
-  if it.label and it.label ~= "" then
-    filters[#filters + 1] = { label = it.label }
-  end
-
-  for _, f in ipairs(filters) do
-    local res = safe(ae.getCraftables, f)
-    if type(res) == "table" and res[1] then
-      local c = res[1]
-      if (type(c) == "table" or type(c) == "userdata") and c.request ~= nil then
-        return c
-      end
-    end
-  end
-
-  if computer.freeMemory() < 49152 then
-    return nil
-  end
-
-  local ok, raw = pcall(ae.getCraftables)
-  if not ok or type(raw) ~= "table" then
-    return nil
-  end
-
-  local found = nil
-  local len = tblLen(raw)
-  if len > 0 then
-    for i = 1, len do
-      local c = raw[i]
-      if (type(c) == "table" or type(c) == "userdata") and c.getItemStack ~= nil then
-        local s = safe(c.getItemStack) or safe(c.getItemStack, c)
-        if stackMatchesItem(s, it) then
-          local sn = s.name or s.id
-          if sn and sn ~= it.name and tostring(sn):find(":", 1, true) and not tostring(it.name):find(":", 1, true) then
-            it.name = sn
-            saveData()
-          end
-          found = c
-          break
-        end
-      end
-      raw[i] = nil
-      if i % 50 == 0 then os.sleep(0) end
-    end
-  end
-
-  return found
-end
-
+-------------------- ДВИЖОК ЗАКАЗА КРАФТА --------------------
 local function dispatchCraft(it, amount, freeCpus)
   if not ae then return false end
   local now = computer.uptime()
@@ -803,10 +826,12 @@ local function drawTabBar()
   tabRegions[#tabRegions + 1] = { action = "SORT", x1 = x + 1, x2 = x + unicode.len(sortTxt), y = TAB_Y }
   x = x + unicode.len(sortTxt) + 2
 
-  local sW = math.max(10, W - x - 1)
-  local sTxt = searchQuery == "" and "Поиск (/)..." or ("/" .. searchQuery)
-  drawText(x, TAB_Y, padR(sTxt, sW), searchQuery == "" and C.MUTED or C.ACCENT, C.PANEL)
-  tabRegions[#tabRegions + 1] = { action = "SEARCH", x1 = x, x2 = x + sW - 1, y = TAB_Y }
+  local sW = math.max(1, W - x)
+  if sW >= 6 then
+    local sTxt = searchQuery == "" and "Поиск (/)..." or ("/" .. searchQuery)
+    drawText(x, TAB_Y, padR(sTxt, sW), searchQuery == "" and C.MUTED or C.ACCENT, C.PANEL)
+    tabRegions[#tabRegions + 1] = { action = "SEARCH", x1 = x, x2 = x + sW - 1, y = TAB_Y }
+  end
 
   drawText(1, TAB_Y + 1, string.rep("─", W), C.BORDER, C.BG)
 end
@@ -1075,7 +1100,7 @@ local function addItemFlow(name, dmg, defLabel)
       local newIt = {
         name = name, dmg = dmg or 0, label = defLabel,
         target = target, batch = batch, prio = 2, paused = false, current = 0,
-        nextCheck = 0,
+        nextCheck = 0, fallbackChecked = false, qtyDiagLogged = false,
       }
       items[#items + 1] = newIt
       selectedIdx = #items
@@ -1229,6 +1254,7 @@ local function triggerAction(id)
         end
         it.nextCheck = 0
         it.warned = false
+        it.fallbackChecked = false
         dispatchCraft(it, it.batch, freeCpus)
       end
     elseif id == "PAUSE" then
@@ -1261,6 +1287,7 @@ local function handleTouch(x, y)
             refreshPowerAndCpus()
             for _, it in ipairs(items) do
               it.warned = false
+              it.fallbackChecked = false
               it.qtyDiagLogged = false
               it.nextCheck = 0
               scanOneItem(it)
@@ -1278,11 +1305,7 @@ local function handleTouch(x, y)
           modal = { kind = "SETTINGS", sel = 1 }
           drawModal()
         elseif hr.id == "EXIT" then
-          saveData()
-          gpu.setBackground(0x000000)
-          gpu.setForeground(0xFFFFFF)
-          term.clear()
-          os.exit()
+          quitRequested = true
         end
         return
       end
@@ -1362,7 +1385,7 @@ local function main()
     renderUI()
   end
 
-  while true do
+  while not quitRequested do
     renderUI()
 
     local ev, _, a, b, c = event.pull(0.1)
@@ -1400,12 +1423,10 @@ local function main()
       modal.buf = modal.buf .. tostring(a or "")
       drawModal()
     elseif ev == "interrupted" then
-      saveData()
-      gpu.setBackground(0x000000)
-      gpu.setForeground(0xFFFFFF)
-      term.clear()
-      break
+      quitRequested = true
     end
+
+    if quitRequested then break end
 
     local now = computer.uptime()
 
@@ -1429,6 +1450,11 @@ local function main()
       lastCraftTime = now
     end
   end
+
+  saveData()
+  gpu.setBackground(0x000000)
+  gpu.setForeground(0xFFFFFF)
+  term.clear()
 end
 
 local ok, err = xpcall(main, debug.traceback)
