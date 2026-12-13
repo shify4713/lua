@@ -3,12 +3,13 @@
   Среда: Minecraft 1.7.10 / OpenOS 1.6.1 / Lua 5.2 / AE2
   Подключение: Компьютер + Адаптер <-> МЭ Интерфейс
   Возможности:
-    - Ноль полных сканов МЭ (мгновенный отклик на огромных базах)
-    - Двойной API AE2: getItemDetail/requestCrafting (как в Singularity) + фильтрованный OC AE2
-    - Умная пошаговая перерисовка (шапка / список / инспектор / лог обновляются раздельно)
+    - Неблокирующий 10Hz цикл: интерфейс НИКОГДА не зависает и не теряет клики
+    - Фоновая индексация шаблонов по 25 шт/тик (без os.sleep и фризов)
+    - Поддержка всех форматов AE2 API: getItemDetail / requestCrafting +
+      getItemsInNetwork / getCraftables ({name, damage} и {id, dmg})
+    - Точная диагностика: разделяет "Нет шаблона" и "Нет ресов / занят ЦП"
     - Настройка Цели (Target), Пачки (Batch), Приоритета (ВЫС/НОРМ/НИЗ), резерва ЦП и порога энергии
     - Добавление предметов через слот МЭ Интерфейса (+ ИНТЕРФЕЙС) или по ID (+ ПО ID)
-    - Удобные неблокирующие окна с кнопками [ СОХРАНИТЬ ] / [ ЗАКРЫТЬ ] (без Esc)
 ]]
 
 local component = require("component")
@@ -72,6 +73,17 @@ local ae = nil
 local aeKind = "Отключено"
 local aePower = { pct = 100 }
 local aeCpus = {}
+
+-- Инкрементальный кеш шаблонов (без фризов)
+local craftMap = {}        -- "name@dmg" и "name@any" -> craftable
+local craftIndexState = {
+  active = false,
+  done   = false,
+  raw    = nil,
+  keys   = {},
+  pos    = 1,
+  total  = 0,
+}
 
 local scanIdx = 1
 local lastStatTime = 0
@@ -140,6 +152,10 @@ local function fmtNum(n)
   elseif n >= 10000 then return string.format("%.1fk", n / 1e3)
   end
   return tostring(n)
+end
+
+local function itemKey(name, dmg)
+  return tostring(name or "?") .. "@" .. tostring(math.floor(tonumber(dmg) or 0))
 end
 
 local function logMsg(txt, lvl)
@@ -268,6 +284,75 @@ local function readInterfaceSlot()
   return nil
 end
 
+-------------------- ФОНОВЫЙ ИНДЕКСАТОР ШАБЛОНОВ (БЕЗ ЛАГОВ) --------------------
+local function startPatternIndex()
+  if not ae or ae.getCraftables == nil then return end
+  local raw = safe(ae.getCraftables)
+  if type(raw) ~= "table" then return end
+
+  local keys = {}
+  local len = tblLen(raw)
+  if len > 0 then
+    for i = 1, len do
+      if raw[i] ~= nil then keys[#keys + 1] = i end
+    end
+  else
+    for k in pairs(raw) do
+      if k ~= "n" then keys[#keys + 1] = k end
+    end
+  end
+
+  craftMap = {}
+  craftIndexState = {
+    active = (#keys > 0),
+    done   = (#keys == 0),
+    raw    = raw,
+    keys   = keys,
+    pos    = 1,
+    total  = #keys,
+  }
+  dirtyHeader = true
+end
+
+local function stepPatternIndex()
+  local st = craftIndexState
+  if not st.active or not st.raw then return end
+
+  local endPos = math.min(st.total, st.pos + 24)
+  for i = st.pos, endPos do
+    local c = st.raw[st.keys[i]]
+    if (type(c) == "table" or type(c) == "userdata") and c.getItemStack ~= nil then
+      local s = safe(c.getItemStack)
+      if type(s) == "table" then
+        local name = s.name or s.id
+        if name then
+          local dmg = math.floor(tonumber(s.damage or s.dmg) or 0)
+          craftMap[itemKey(name, dmg)] = c
+          if not craftMap[itemKey(name, -1)] then
+            craftMap[itemKey(name, -1)] = c
+          end
+        end
+      end
+    end
+  end
+
+  st.pos = endPos + 1
+  if st.pos > st.total then
+    st.active = false
+    st.done = true
+    st.raw = nil
+    st.keys = {}
+    -- Сбросим флаги warned, чтобы предметы сразу попробовали крафт после индексации
+    for _, it in ipairs(items) do
+      it.warned = false
+      it.nextCheck = 0
+    end
+    logMsg("Индекс шаблонов готов (" .. st.total .. " шт.)", "ACC")
+    dirtyHeader = true
+    dirtyList = true
+  end
+end
+
 local function refreshPowerAndCpus()
   if not ae then return end
 
@@ -312,7 +397,7 @@ end
 local function queryItemQty(name, dmg)
   if not ae then return 0 end
 
-  -- Способ 1: getItemDetail({id, dmg}) (мгновенный, как в Singularity.txt)
+  -- Способ 1: getItemDetail({id, dmg}) (как в Singularity.txt)
   if ae.getItemDetail ~= nil then
     local ok, data = pcall(ae.getItemDetail, { id = name, dmg = dmg })
     if ok and data and data.all ~= nil then
@@ -323,25 +408,32 @@ local function queryItemQty(name, dmg)
     end
   end
 
-  -- Способ 2: фильтрованный getItemsInNetwork({name, damage})
+  -- Способ 2: все варианты фильтра для getItemsInNetwork
   if ae.getItemsInNetwork ~= nil then
-    local res = safe(ae.getItemsInNetwork, { name = name, damage = dmg })
-    if (type(res) ~= "table" or tblLen(res) == 0) and dmg == 0 then
-      res = safe(ae.getItemsInNetwork, { name = name })
-    end
-    local qty = 0
-    if type(res) == "table" then
-      iterTable(res, function(s)
-        if type(s) == "table" then
-          local sn = s.name or s.id
-          local sd = math.floor(tonumber(s.damage or s.dmg) or 0)
-          if sn == name and (sd == dmg or dmg == 0) then
-            qty = qty + math.floor(tonumber(s.size or s.qty or s.count) or 0)
+    local filters = {
+      { name = name, damage = dmg },
+      { id = name, dmg = dmg },
+      { name = name },
+      { id = name },
+    }
+    for _, f in ipairs(filters) do
+      local res = safe(ae.getItemsInNetwork, f)
+      if type(res) == "table" and tblLen(res) > 0 then
+        local qty = 0
+        local matched = false
+        iterTable(res, function(s)
+          if type(s) == "table" then
+            local sn = s.name or s.id
+            local sd = math.floor(tonumber(s.damage or s.dmg) or 0)
+            if sn == name and (sd == dmg or dmg == 0) then
+              qty = qty + math.floor(tonumber(s.size or s.qty or s.count) or 0)
+              matched = true
+            end
           end
-        end
-      end)
+        end)
+        if matched then return qty end
+      end
     end
-    return qty
   end
 
   return 0
@@ -390,11 +482,40 @@ local function scanOneItem(it)
 end
 
 -------------------- ДВИЖОК ЗАКАЗА КРАФТА --------------------
+local function findCraftObj(name, dmg)
+  -- 1. Быстрый поиск в инкрементальном кеше
+  local cached = craftMap[itemKey(name, dmg)] or craftMap[itemKey(name, -1)]
+  if cached then return cached end
+
+  -- 2. Все варианты точечного фильтра getCraftables
+  if ae.getCraftables ~= nil then
+    local filters = {
+      { name = name, damage = dmg },
+      { id = name, dmg = dmg },
+    }
+    if dmg == 0 then
+      filters[#filters + 1] = { name = name }
+      filters[#filters + 1] = { id = name }
+    end
+    for _, f in ipairs(filters) do
+      local res = safe(ae.getCraftables, f)
+      if type(res) == "table" and res[1] then
+        local c = res[1]
+        if (type(c) == "table" or type(c) == "userdata") and c.request ~= nil then
+          return c
+        end
+      end
+    end
+  end
+
+  return nil
+end
+
 local function dispatchCraft(it, amount, freeCpus)
   if not ae then return false end
   local now = computer.uptime()
 
-  -- Путь 1: прямой requestCrafting({id, dmg}, amount) (как в Singularity.txt)
+  -- Путь 1: прямой requestCrafting({id, dmg}, amount) (OpenPeripheral / Singularity)
   if ae.requestCrafting ~= nil then
     local ok, res = pcall(ae.requestCrafting, { id = it.name, dmg = it.dmg }, amount)
     if ok and res then
@@ -410,60 +531,55 @@ local function dispatchCraft(it, amount, freeCpus)
     end
   end
 
-  -- Путь 2: фильтрованный getCraftables({name, damage})
-  if ae.getCraftables ~= nil then
-    local craftObj = nil
-    local filtered = safe(ae.getCraftables, { name = it.name, damage = it.dmg })
-    if type(filtered) == "table" and filtered[1] then
-      craftObj = filtered[1]
-    elseif it.dmg == 0 then
-      local filtered2 = safe(ae.getCraftables, { name = it.name })
-      if type(filtered2) == "table" and filtered2[1] then
-        craftObj = filtered2[1]
-      end
+  -- Путь 2: стандартный OC AE2 craftObj.request()
+  local craftObj = findCraftObj(it.name, it.dmg)
+  if craftObj and craftObj.request ~= nil then
+    it.warned = false
+    local cpuName = freeCpus and freeCpus[1]
+    local ok, res, errReason = false, nil, nil
+    if cpuName then
+      ok, res, errReason = pcall(function() return craftObj.request(amount, false, cpuName) end)
+    end
+    if not ok or not res then
+      ok, res, errReason = pcall(function() return craftObj.request(amount) end)
     end
 
-    if craftObj and (type(craftObj) == "table" or type(craftObj) == "userdata") and craftObj.request ~= nil then
-      it.warned = false
-      local cpuName = freeCpus and freeCpus[1]
-      local ok, res = false, nil
-      if cpuName then
-        ok, res = pcall(function() return craftObj.request(amount, false, cpuName) end)
-      end
-      if not ok or not res then
-        ok, res = pcall(function() return craftObj.request(amount) end)
-      end
-
-      if ok and res then
-        if type(res) == "table" or type(res) == "userdata" then
-          local okC, canceled = pcall(function() return res.isCanceled and res.isCanceled() end)
-          if okC and canceled then
-            logMsg("Отмена (нет ресов/ЦП): " .. trunc(it.label, 20), "WARN")
-            it.nextCheck = now + 15
-            return false
-          end
-          it.craft_task = res
-        else
-          it.craft_task = nil
+    if ok and res then
+      if type(res) == "table" or type(res) == "userdata" then
+        local okC, canceled = pcall(function() return res.isCanceled and res.isCanceled() end)
+        if okC and canceled then
+          logMsg("Отмена (нет ресов/ЦП): " .. trunc(it.label, 20), "WARN")
+          it.nextCheck = now + 15
+          return false
         end
-        if cpuName and freeCpus then table.remove(freeCpus, 1) end
-        it.is_waiting = true
-        it.wait_qty = it.current
-        it.last_batch = amount
-        it.wait_timeout = now + cfg.craftTimeout
-        logMsg(string.format("Заказ +%d %s", amount, trunc(it.label, 24)), "OK")
-        dirtyList = true; dirtyHeader = true; dirtyTabs = true
-        return true
+        it.craft_task = res
       else
-        logMsg("Занят ЦП / нет ресов: " .. trunc(it.label, 20), "WARN")
-        it.nextCheck = now + 10
-        return false
+        it.craft_task = nil
       end
+      if cpuName and freeCpus then table.remove(freeCpus, 1) end
+      it.is_waiting = true
+      it.wait_qty = it.current
+      it.last_batch = amount
+      it.wait_timeout = now + cfg.craftTimeout
+      logMsg(string.format("Заказ +%d %s", amount, trunc(it.label, 24)), "OK")
+      dirtyList = true; dirtyHeader = true; dirtyTabs = true
+      return true
+    else
+      local msg = errReason and tostring(errReason) or "нет ресов или занят ЦП"
+      logMsg("Отказ (" .. trunc(msg, 18) .. "): " .. trunc(it.label, 18), "WARN")
+      it.nextCheck = now + 10
+      return false
     end
   end
 
+  -- Если индексация ещё не завершена, просто подождём её без ложной ошибки
+  if craftIndexState.active then
+    it.nextCheck = now + 2
+    return false
+  end
+
   if not it.warned then
-    logMsg("Нет шаблона / ресов: " .. trunc(it.label, 22), "ERR")
+    logMsg("Нет шаблона в МЭ: " .. trunc(it.label, 22), "ERR")
     it.warned = true
   end
   it.nextCheck = now + 30
@@ -653,9 +769,11 @@ local function drawHeader()
     local waitCount = 0
     for _, it in ipairs(items) do if it.is_waiting then waitCount = waitCount + 1 end end
     drawText(58, 2, string.format("ЗАДАЧ:%d/%d", waitCount, cfg.maxConcurrent), C.TEXT, C.HEADER)
+    if craftIndexState.active then
+      drawText(71, 2, string.format("ИНДЕКС:%d/%d", math.min(craftIndexState.pos, craftIndexState.total), craftIndexState.total), C.WARN, C.HEADER)
+    end
   end
 
-  -- Динамическое выравнивание кнопок справа (не наедут ни на каком экране)
   hdrRegions = {}
   local exitTxt = " ВЫХОД "
   local cfgTxt  = " НАСТРОЙКИ "
@@ -1156,8 +1274,9 @@ local function handleTouch(x, y)
         if hr.id == "REFRESH" then
           if ae or connectAE() then
             refreshPowerAndCpus()
+            startPatternIndex()
             for _, it in ipairs(items) do scanOneItem(it) end
-            logMsg("Данные обновлены", "ACC")
+            logMsg("Обновление и переиндексация...", "ACC")
             dirtyList = true; dirtyHeader = true; dirtyTabs = true
           end
         elseif hr.id == "TOGGLE" then
@@ -1251,6 +1370,7 @@ local function main()
 
   if ae then
     refreshPowerAndCpus()
+    startPatternIndex()
     renderUI()
   end
 
@@ -1297,6 +1417,11 @@ local function main()
       gpu.setForeground(0xFFFFFF)
       term.clear()
       break
+    end
+
+    -- Неблокирующая индексация шаблонов (25 шт. за тик, 0 лагов)
+    if craftIndexState.active then
+      stepPatternIndex()
     end
 
     local now = computer.uptime()
