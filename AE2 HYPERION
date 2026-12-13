@@ -1,15 +1,14 @@
 --[[
   AE2 HYPERION // Autonomous Auto-Crafting Core for OpenComputers
-  Target: Minecraft 1.7.10 / OpenOS 1.6.1+ / Lua 5.2 / AE2
-  Hardware: Computer + Adapter <-> ME Interface (also supports ME Controller)
+  Target: Minecraft 1.7.10 / OpenOS 1.6.1 / Lua 5.2 / AE2
+  Hardware: Computer + Adapter <-> ME Interface
   Features:
-    - Adapter + ME Interface priority discovery + auto-reconnect
-    - Robust Interface slot reader: scans all me_interface proxies (getStackInSlot 1..18,
-      getInterfaceConfiguration 1..9) + Inventory Controller fallback across all sides
+    - Adapter + ME Interface priority discovery (supports callable-table OC proxies)
+    - Direct Interface slot reader (getStackInSlot 1..18 + optional Inventory Controller)
     - O(1) batch network inventory scan (eliminates N+1 lag)
     - Smart Craft Engine: Priority tiers (HIGH/NORM/LOW), % deficit sorting, CPU reservation,
       min AE energy brownout protection, immediate cancel detection & timeout recovery
-    - Non-blocking T2/T3 GPU GUI: background engine never freezes during input/modals
+    - Non-blocking T2/T3 GPU GUI with clickable modal Close/Save buttons (no Esc needed!)
     - Built-in searchable AE2 Craftables Browser + Interface quick-add
     - Live CPU Monitor tab, Filter tabs (ALL/ACTIVE/LOW/PAUSED/CPUs), Mouse wheel & Keyboard nav
     - Persistent config & database (/home/hyperion_ac.dat)
@@ -74,7 +73,7 @@ local scroll = 1
 
 local ae = nil
 local aeKind = "Disconnected"
-local aePower = { stored = 0, max = 1, pct = 0 }
+local aePower = { stored = 0, max = 1, pct = 100 }
 local aeCpus = {}
 local craftablesCache = {}      -- list of {name, dmg, label, mod}
 local craftablesMap = {}        -- key "name@dmg" -> craftable userdata/table
@@ -88,7 +87,7 @@ local modal = nil       -- active non-blocking modal state
 
 -------------------- UTILS --------------------
 local function safe(fn, ...)
-  if type(fn) ~= "function" then return nil end
+  if fn == nil then return nil end
   local ok, a, b = pcall(fn, ...)
   if ok then return a, b end
   return nil
@@ -217,7 +216,7 @@ local function findAE()
   -- Priority 1: ME Interface via Adapter
   for addr in component.list("me_interface") do
     local ok, proxy = pcall(component.proxy, addr)
-    if ok and proxy and type(proxy.getItemsInNetwork) == "function" then
+    if ok and proxy and proxy.getItemsInNetwork ~= nil then
       return proxy, "me_interface"
     end
   end
@@ -225,7 +224,7 @@ local function findAE()
   for addr, ctype in component.list() do
     if tostring(ctype):find("me_") and ctype ~= "me_controller" then
       local ok, proxy = pcall(component.proxy, addr)
-      if ok and proxy and type(proxy.getItemsInNetwork) == "function" then
+      if ok and proxy and proxy.getItemsInNetwork ~= nil then
         return proxy, tostring(ctype)
       end
     end
@@ -233,7 +232,7 @@ local function findAE()
   -- Priority 3: ME Controller fallback
   for addr in component.list("me_controller") do
     local ok, proxy = pcall(component.proxy, addr)
-    if ok and proxy and type(proxy.getItemsInNetwork) == "function" then
+    if ok and proxy and proxy.getItemsInNetwork ~= nil then
       return proxy, "me_controller"
     end
   end
@@ -241,9 +240,8 @@ local function findAE()
 end
 
 local function ensureAE()
-  if ae then
-    local ok = pcall(ae.getStoredPower)
-    if ok then return true end
+  if ae and ae.address and component.type(ae.address) ~= nil then
+    return true
   end
   local newAe, kind = findAE()
   if newAe then
@@ -263,7 +261,7 @@ local function isValidStack(s)
 end
 
 local function readInterfaceSlot()
-  -- Check all connected me_interface components (handles multiple interfaces cleanly)
+  -- Scan all connected me_interface proxies via getStackInSlot (1..18)
   local interfaces = {}
   if ae then interfaces[#interfaces + 1] = ae end
   for addr in component.list("me_interface") do
@@ -274,16 +272,7 @@ local function readInterfaceSlot()
   end
 
   for _, iface in ipairs(interfaces) do
-    -- 1. Check ME Interface Configuration slots 1..9 (top row / ghost filter slots)
-    if type(iface.getInterfaceConfiguration) == "function" then
-      for slot = 1, 9 do
-        local s = safe(iface.getInterfaceConfiguration, slot)
-        if isValidStack(s) then return s end
-      end
-    end
-
-    -- 2. Check getStackInSlot 1..18 (works on OC builds that expose interface slots directly)
-    if type(iface.getStackInSlot) == "function" then
+    if iface.getStackInSlot ~= nil then
       for slot = 1, 18 do
         local s = safe(iface.getStackInSlot, slot)
         if isValidStack(s) then return s end
@@ -291,7 +280,7 @@ local function readInterfaceSlot()
     end
   end
 
-  -- 3. Fallback: Inventory Controller upgrade inside the Adapter (scans all sides & slots 1..18)
+  -- Fallback: Inventory Controller upgrade inside Adapter (scans all sides & slots 1..18)
   if component.isAvailable("inventory_controller") then
     local inv = component.inventory_controller
     for side = 0, 5 do
@@ -307,14 +296,17 @@ end
 
 local function refreshPowerAndCpus()
   if not ae then return end
-  local stored = tonumber(safe(ae.getStoredPower)) or 0
-  local maxP   = tonumber(safe(ae.getMaxStoredPower)) or 1
-  if maxP < 1 then maxP = 1 end
-  aePower = {
-    stored = math.floor(stored),
-    max    = math.floor(maxP),
-    pct    = math.min(100, math.floor((stored / maxP) * 100 + 0.5))
-  }
+  local stored = tonumber(safe(ae.getStoredPower))
+  local maxP   = tonumber(safe(ae.getMaxStoredPower))
+  if stored and maxP and maxP > 0 then
+    aePower = {
+      stored = math.floor(stored),
+      max    = math.floor(maxP),
+      pct    = math.min(100, math.floor((stored / maxP) * 100 + 0.5))
+    }
+  else
+    aePower = { stored = 0, max = 1, pct = 100 }
+  end
 
   local rawCpus = safe(ae.getCpus)
   local list = {}
@@ -348,7 +340,7 @@ local function refreshCraftables(force)
   local seen = {}
 
   iterTable(raw, function(c)
-    if (type(c) == "table" or type(c) == "userdata") and type(c.getItemStack) == "function" then
+    if (type(c) == "table" or type(c) == "userdata") and c.getItemStack ~= nil then
       local s = safe(c.getItemStack)
       if type(s) == "table" then
         local name = s.name or s.id
@@ -454,7 +446,7 @@ local function findCraftObj(name, dmg)
   local filtered = safe(function() return ae.getCraftables({ name = name, damage = dmg }) end)
   if type(filtered) == "table" and filtered[1] then
     local c = filtered[1]
-    if (type(c) == "table" or type(c) == "userdata") and type(c.request) == "function" then
+    if (type(c) == "table" or type(c) == "userdata") and c.request ~= nil then
       return c
     end
   end
@@ -835,14 +827,17 @@ local function drawModal()
   if not modal then return end
   if modal.kind == "PROMPT" then
     local mw = math.min(60, W - 6)
-    local mh = 7
+    local mh = 8
     local mx = math.floor((W - mw) / 2)
     local my = math.floor((H - mh) / 2)
     drawBox(mx, my, mw, mh, modal.title, C.BORDER, C.PANEL)
     drawText(mx + 2, my + 2, trunc(modal.label, mw - 4), C.TEXT, C.PANEL)
     fillRect(mx + 2, my + 3, mw - 4, 1, " ", C.ACCENT, C.BG)
     drawText(mx + 3, my + 3, trunc(modal.buf .. "_", mw - 6), C.ACCENT, C.BG)
-    drawText(mx + 2, my + 5, "[Enter] Confirm   [Esc] Cancel", C.MUTED, C.PANEL)
+    drawText(mx + 2, my + 5, " [ OK ] ", C.BG, C.OK)
+    drawText(mx + 12, my + 5, " [ CANCEL ] ", C.ERR, C.BTN)
+    drawText(mx + 26, my + 5, "[Enter] Confirm", C.MUTED, C.PANEL)
+    modal.box = { mx = mx, my = my, mw = mw, mh = mh }
   elseif modal.kind == "BROWSER" then
     local mw = math.min(84, W - 6)
     local mh = math.min(26, H - 6)
@@ -864,7 +859,8 @@ local function drawModal()
         drawText(mx + mw - 19, y, padR(it.mod, 16), C.MUTED, bg)
       end
     end
-    drawText(mx + 2, my + mh - 2, "[Up/Dn] Select  [Type] Filter  [Enter/Click] Add  [Esc] Close", C.MUTED, C.PANEL)
+    drawText(mx + 2, my + mh - 2, "[Up/Dn] [Type] [Enter/Click] Add", C.MUTED, C.PANEL)
+    drawText(mx + mw - 12, my + mh - 2, " [ CLOSE ] ", C.ERR, C.BTN)
     modal.box = { mx = mx, my = my, mw = mw, mh = mh, rows = rows }
   elseif modal.kind == "SETTINGS" then
     local mw = math.min(58, W - 6)
@@ -889,7 +885,8 @@ local function drawModal()
       drawText(mx + 3, y, padR(f.label, 30), sel and C.ACCENT or C.TEXT, bg)
       drawText(mx + 36, y, "[-] " .. string.format("%4d", cfg[f.key]) .. " [+]", C.ACCENT2, bg)
     end
-    drawText(mx + 2, my + mh - 2, "[Up/Dn] Row  [Left/Right or Click -/+] Adjust  [Esc] Save", C.MUTED, C.PANEL)
+    drawText(mx + 2, my + mh - 2, "[Up/Dn] [Left/Right or -/+]", C.MUTED, C.PANEL)
+    drawText(mx + mw - 18, my + mh - 2, " [ SAVE & CLOSE ] ", C.BG, C.OK)
     modal.box = { mx = mx, my = my, mw = mw, mh = mh }
   end
 end
@@ -978,7 +975,7 @@ local function addFromSlot1()
   if not ensureAE() then return logMsg("AE2 not connected!", "ERR") end
   local stack = readInterfaceSlot()
   if not isValidStack(stack) then
-    return logMsg("Interface empty (put item in Config/Storage slot)", "ERR")
+    return logMsg("Interface empty (put item in slot 1)", "ERR")
   end
   local name = stack.name or stack.id
   local dmg = math.floor(tonumber(stack.damage or stack.dmg) or 0)
@@ -988,14 +985,6 @@ end
 
 -------------------- INPUT HANDLERS --------------------
 local function handleModalKey(char, code)
-  if code == 1 then -- Esc
-    if modal.kind == "SETTINGS" then saveData() end
-    modal = nil
-    fullRedraw = true
-    uiDirty = true
-    return
-  end
-
   if modal.kind == "PROMPT" then
     if code == 28 then -- Enter
       local cb = modal.onConfirm
@@ -1052,14 +1041,38 @@ local function handleModalKey(char, code)
       local dir = (code == 205) and 1 or -1
       cfg[f.key] = math.max(f.min, cfg[f.key] + dir * f.step)
       uiDirty = true
+    elseif code == 28 then -- Enter saves and closes Settings
+      saveData()
+      modal = nil
+      fullRedraw = true
+      uiDirty = true
     end
   end
 end
 
 local function handleModalTouch(x, y)
-  if modal.kind == "BROWSER" and modal.box then
-    local b = modal.box
+  local b = modal.box
+  if not b then return end
+
+  if modal.kind == "PROMPT" then
     if x < b.mx or x >= b.mx + b.mw or y < b.my or y >= b.my + b.mh then
+      modal = nil; fullRedraw = true; uiDirty = true; return
+    end
+    if y == b.my + 5 then
+      if x >= b.mx + 2 and x <= b.mx + 9 then -- [ OK ]
+        local cb = modal.onConfirm
+        local val = modal.buf
+        modal = nil; fullRedraw = true; uiDirty = true
+        if cb then cb(val) end
+      elseif x >= b.mx + 12 and x <= b.mx + 23 then -- [ CANCEL ]
+        modal = nil; fullRedraw = true; uiDirty = true
+      end
+    end
+  elseif modal.kind == "BROWSER" then
+    if x < b.mx or x >= b.mx + b.mw or y < b.my or y >= b.my + b.mh then
+      modal = nil; fullRedraw = true; uiDirty = true; return
+    end
+    if y == b.my + b.mh - 2 and x >= b.mx + b.mw - 12 and x <= b.mx + b.mw - 2 then
       modal = nil; fullRedraw = true; uiDirty = true; return
     end
     local r = y - (b.my + 3)
@@ -1071,9 +1084,11 @@ local function handleModalTouch(x, y)
         addItemFlow(picked.name, picked.dmg, picked.label)
       end
     end
-  elseif modal.kind == "SETTINGS" and modal.box then
-    local b = modal.box
+  elseif modal.kind == "SETTINGS" then
     if x < b.mx or x >= b.mx + b.mw or y < b.my or y >= b.my + b.mh then
+      saveData(); modal = nil; fullRedraw = true; uiDirty = true; return
+    end
+    if y == b.my + b.mh - 2 and x >= b.mx + b.mw - 18 and x <= b.mx + b.mw - 1 then
       saveData(); modal = nil; fullRedraw = true; uiDirty = true; return
     end
     local idx = y - (b.my + 2)
