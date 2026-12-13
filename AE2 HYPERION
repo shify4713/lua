@@ -4,10 +4,9 @@
   Подключение: Компьютер + Адаптер <-> МЭ Интерфейс
   Оптимизация:
     - Нулевое хранение лишних объектов в ОЗУ (без индексации 1000+ схем в памяти)
-    - Точечный поиск шаблонов по фильтрам AE2 + безопасный потоковый фолбэк с GC
+    - Точечный поиск предметов и шаблонов по фильтрам + label + короткое имя
+    - Автоматическое исправление неполного ID при нахождении шаблона
     - Неблокирующий 10Hz цикл: интерфейс не зависает и не теряет клики
-    - Поддержка всех форматов AE2 API: getItemDetail / requestCrafting +
-      getItemsInNetwork / getCraftables ({name, damage} и {id, dmg})
 ]]
 
 local component = require("component")
@@ -101,8 +100,7 @@ local function freeRamPct()
 end
 
 local function checkMemory()
-  local free = computer.freeMemory()
-  if free < 65536 then
+  if computer.freeMemory() < 65536 then
     collectgarbage("collect")
   end
 end
@@ -329,19 +327,40 @@ local function refreshPowerAndCpus()
   if activeTab == "ЦП" and changed then dirtyList = true end
 end
 
-local function queryItemQty(name, dmg)
-  if not ae then return 0 end
+local function stackMatchesItem(s, it)
+  if type(s) ~= "table" then return false end
+  local sn = s.name or s.id
+  local sd = math.floor(tonumber(s.damage or s.dmg) or 0)
+  if sd ~= (it.dmg or 0) then return false end
 
+  if sn == it.name then return true end
+
+  local itShort = tostring(it.name):match(":(.+)$") or tostring(it.name)
+  local sShort  = sn and (tostring(sn):match(":(.+)$") or tostring(sn)) or ""
+  if sShort ~= "" and sShort == itShort then return true end
+
+  if it.label and it.label ~= "" and s.label == it.label then return true end
+  return false
+end
+
+local function queryItemQty(it)
+  if not ae or not it then return 0 end
+  local name = it.name
+  local dmg = it.dmg or 0
+
+  -- 1. OpenPeripheral getItemDetail
   if ae.getItemDetail ~= nil then
     local ok, data = pcall(ae.getItemDetail, { id = name, dmg = dmg })
     if ok and data and data.all ~= nil then
       local ok2, st = pcall(data.all)
+      if not ok2 then ok2, st = pcall(data.all, data) end
       if ok2 and type(st) == "table" then
         return math.floor(tonumber(st.qty or st.size or st.count) or 0)
       end
     end
   end
 
+  -- 2. OpenComputers getItemsInNetwork (с фильтрами)
   if ae.getItemsInNetwork ~= nil then
     local filters = {
       { name = name, damage = dmg },
@@ -351,23 +370,37 @@ local function queryItemQty(name, dmg)
       filters[#filters + 1] = { name = name }
       filters[#filters + 1] = { id = name }
     end
+    if it.label and it.label ~= "" then
+      filters[#filters + 1] = { label = it.label }
+    end
+
+    local lastErr = nil
     for _, f in ipairs(filters) do
-      local res = safe(ae.getItemsInNetwork, f)
-      if type(res) == "table" and tblLen(res) > 0 then
+      local ok, res = pcall(ae.getItemsInNetwork, f)
+      if not ok then
+        lastErr = tostring(res)
+      elseif type(res) == "table" and tblLen(res) > 0 then
         local qty = 0
         local matched = false
         iterTable(res, function(s)
-          if type(s) == "table" then
+          if stackMatchesItem(s, it) then
+            qty = qty + math.floor(tonumber(s.size or s.qty or s.count) or 0)
+            matched = true
+            -- Авто-дополнение полного mod:id если предмет был добавлен без префикса
             local sn = s.name or s.id
-            local sd = math.floor(tonumber(s.damage or s.dmg) or 0)
-            if sn == name and sd == dmg then
-              qty = qty + math.floor(tonumber(s.size or s.qty or s.count) or 0)
-              matched = true
+            if sn and sn ~= it.name and tostring(sn):find(":", 1, true) and not tostring(it.name):find(":", 1, true) then
+              it.name = sn
+              saveData()
             end
           end
         end)
         if matched then return qty end
       end
+    end
+
+    if lastErr and not it.qtyDiagLogged then
+      it.qtyDiagLogged = true
+      logMsg("getItemsInNetwork err: " .. trunc(lastErr, 24), "WARN")
     end
   end
 
@@ -377,7 +410,7 @@ end
 local function scanOneItem(it)
   if not it or not ae then return end
   local now = computer.uptime()
-  local qty = queryItemQty(it.name, it.dmg)
+  local qty = queryItemQty(it)
   local changed = false
 
   if it.current ~= qty then
@@ -405,6 +438,9 @@ local function scanOneItem(it)
     if done then
       it.is_waiting = false
       it.craft_task = nil
+      it.nextCheck = now + 4
+      local freshQty = queryItemQty(it)
+      if freshQty ~= it.current then it.current = freshQty end
       changed = true
     end
   end
@@ -420,7 +456,6 @@ end
 local function findCraftObj(it)
   if not ae or ae.getCraftables == nil then return nil end
 
-  -- 1. Быстрый точечный поиск по фильтрам (возвращает 0-1 объект, память не тратится)
   local filters = {
     { name = it.name, damage = it.dmg },
     { id = it.name, dmg = it.dmg },
@@ -443,7 +478,6 @@ local function findCraftObj(it)
     end
   end
 
-  -- 2. Потоковый фолбэк (только если фильтры не сработали, с чисткой памяти)
   collectgarbage("collect")
   if computer.freeMemory() < 49152 then
     return nil
@@ -455,25 +489,20 @@ local function findCraftObj(it)
   end
 
   local found = nil
-  local shortName = tostring(it.name):match(":(.+)$") or tostring(it.name)
   local len = tblLen(raw)
-  local maxI = (len > 0) and len or 0
-
-  if maxI > 0 then
-    for i = 1, maxI do
+  if len > 0 then
+    for i = 1, len do
       local c = raw[i]
       if (type(c) == "table" or type(c) == "userdata") and c.getItemStack ~= nil then
         local s = safe(c.getItemStack) or safe(c.getItemStack, c)
-        if type(s) == "table" then
+        if stackMatchesItem(s, it) then
           local sn = s.name or s.id
-          local sd = math.floor(tonumber(s.damage or s.dmg) or 0)
-          local sShort = sn and (tostring(sn):match(":(.+)$") or tostring(sn)) or ""
-          if (sn == it.name and sd == it.dmg)
-             or (sShort == shortName and sd == it.dmg)
-             or (it.label ~= "" and s.label == it.label) then
-            found = c
-            break
+          if sn and sn ~= it.name and tostring(sn):find(":", 1, true) and not tostring(it.name):find(":", 1, true) then
+            it.name = sn
+            saveData()
           end
+          found = c
+          break
         end
       end
       raw[i] = nil
@@ -1257,6 +1286,7 @@ local function handleTouch(x, y)
             refreshPowerAndCpus()
             for _, it in ipairs(items) do
               it.warned = false
+              it.qtyDiagLogged = false
               it.nextCheck = 0
               scanOneItem(it)
             end
