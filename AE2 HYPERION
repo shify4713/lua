@@ -99,9 +99,15 @@ local function freeRamPct()
   return math.max(0, math.min(100, math.floor((computer.freeMemory() / tot) * 100 + 0.5)))
 end
 
+local function gc()
+  if type(collectgarbage) == "function" then
+    pcall(collectgarbage, "collect")
+  end
+end
+
 local function checkMemory()
   if computer.freeMemory() < 65536 then
-    collectgarbage("collect")
+    gc()
   end
 end
 
@@ -220,7 +226,7 @@ local function loadData()
       running = data.running
     end
   end
-  collectgarbage("collect")
+  gc()
 end
 
 -------------------- ПОДКЛЮЧЕНИЕ К МЭ (АДАПТЕР + ИНТЕРФЕЙС) --------------------
@@ -478,7 +484,7 @@ local function findCraftObj(it)
     end
   end
 
-  collectgarbage("collect")
+  gc()
   if computer.freeMemory() < 49152 then
     return nil
   end
@@ -508,13 +514,13 @@ local function findCraftObj(it)
       raw[i] = nil
       if i % 80 == 0 then
         os.sleep(0)
-        if computer.freeMemory() < 32768 then collectgarbage("collect") end
+        if computer.freeMemory() < 32768 then gc() end
       end
     end
   end
 
   raw = nil
-  collectgarbage("collect")
+  gc()
   return found
 end
 
@@ -1290,7 +1296,7 @@ local function handleTouch(x, y)
               it.nextCheck = 0
               scanOneItem(it)
             end
-            collectgarbage("collect")
+            gc()
             logMsg("Данные МЭ обновлены (ОЗУ: " .. freeRamPct() .. "%)", "ACC")
             dirtyList = true; dirtyHeader = true; dirtyTabs = true
           end
