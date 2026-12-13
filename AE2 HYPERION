@@ -2,11 +2,6 @@
   AE2 HYPERION // Автономный автокрафт-комплекс для OpenComputers
   Среда: Minecraft 1.7.10 / OpenOS 1.6.1 / Lua 5.2 / AE2
   Подключение: Компьютер + Адаптер <-> МЭ Интерфейс
-  Оптимизация:
-    - Нулевое хранение лишних объектов в ОЗУ (без индексации 1000+ схем в памяти)
-    - Точечный поиск предметов и шаблонов по фильтрам + label + короткое имя
-    - Автоматическое исправление неполного ID при нахождении шаблона
-    - Неблокирующий 10Hz цикл: интерфейс не зависает и не теряет клики
 ]]
 
 local component = require("component")
@@ -75,7 +70,6 @@ local scanIdx = 1
 local lastStatTime = 0
 local lastScanStep = 0
 local lastCraftTime = 0
-local lastGcTime = 0
 
 local dirtyFull   = true
 local dirtyHeader = true
@@ -97,18 +91,6 @@ local function freeRamPct()
   local tot = computer.totalMemory()
   if not tot or tot <= 0 then return 100 end
   return math.max(0, math.min(100, math.floor((computer.freeMemory() / tot) * 100 + 0.5)))
-end
-
-local function gc()
-  if type(collectgarbage) == "function" then
-    pcall(collectgarbage, "collect")
-  end
-end
-
-local function checkMemory()
-  if computer.freeMemory() < 65536 then
-    gc()
-  end
 end
 
 local function tblLen(t)
@@ -178,14 +160,14 @@ local function saveData()
   local cleanItems = {}
   for _, it in ipairs(items) do
     cleanItems[#cleanItems + 1] = {
-      name     = it.name,
-      dmg      = it.dmg or 0,
-      label    = it.label,
-      target   = it.target or 64,
-      batch    = it.batch or 16,
-      prio     = it.prio or 2,
-      paused   = not not it.paused,
-      current  = it.current or 0,
+      name    = it.name,
+      dmg     = it.dmg or 0,
+      label   = it.label,
+      target  = it.target or 64,
+      batch   = it.batch or 16,
+      prio    = it.prio or 2,
+      paused  = not not it.paused,
+      current = it.current or 0,
     }
   end
   local f = io.open(DATA_FILE, "w")
@@ -193,7 +175,6 @@ local function saveData()
     f:write(ser.serialize({ cfg = cfg, items = cleanItems, running = running }))
     f:close()
   end
-  cleanItems = nil
 end
 
 local function loadData()
@@ -203,7 +184,6 @@ local function loadData()
   local raw = f:read("*a")
   f:close()
   local ok, data = pcall(ser.unserialize, raw)
-  raw = nil
   if ok and type(data) == "table" then
     if type(data.cfg) == "table" then
       for k, v in pairs(data.cfg) do
@@ -226,7 +206,6 @@ local function loadData()
       running = data.running
     end
   end
-  gc()
 end
 
 -------------------- ПОДКЛЮЧЕНИЕ К МЭ (АДАПТЕР + ИНТЕРФЕЙС) --------------------
@@ -288,7 +267,7 @@ local function readInterfaceSlot()
   return nil
 end
 
--------------------- МОНИТОРИНГ МЭ (БЕЗ УТЕЧЕК ПАМЯТИ) --------------------
+-------------------- МОНИТОРИНГ МЭ --------------------
 local function refreshPowerAndCpus()
   if not ae then return end
 
@@ -315,7 +294,6 @@ local function refreshPowerAndCpus()
       end
     end)
   end
-  rawCpus = nil
 
   local changed = (aePower.pct ~= newPct or #aeCpus ~= #list)
   if not changed then
@@ -354,7 +332,6 @@ local function queryItemQty(it)
   local name = it.name
   local dmg = it.dmg or 0
 
-  -- 1. OpenPeripheral getItemDetail
   if ae.getItemDetail ~= nil then
     local ok, data = pcall(ae.getItemDetail, { id = name, dmg = dmg })
     if ok and data and data.all ~= nil then
@@ -366,7 +343,6 @@ local function queryItemQty(it)
     end
   end
 
-  -- 2. OpenComputers getItemsInNetwork (с фильтрами)
   if ae.getItemsInNetwork ~= nil then
     local filters = {
       { name = name, damage = dmg },
@@ -392,7 +368,6 @@ local function queryItemQty(it)
           if stackMatchesItem(s, it) then
             qty = qty + math.floor(tonumber(s.size or s.qty or s.count) or 0)
             matched = true
-            -- Авто-дополнение полного mod:id если предмет был добавлен без префикса
             local sn = s.name or s.id
             if sn and sn ~= it.name and tostring(sn):find(":", 1, true) and not tostring(it.name):find(":", 1, true) then
               it.name = sn
@@ -458,7 +433,7 @@ local function scanOneItem(it)
   end
 end
 
--------------------- ТОЧЕЧНЫЙ ПОИСК ШАБЛОНА (БЕЗ ПЕРЕПОЛНЕНИЯ ОЗУ) --------------------
+-------------------- ТОЧЕЧНЫЙ ПОИСК ШАБЛОНА --------------------
 local function findCraftObj(it)
   if not ae or ae.getCraftables == nil then return nil end
 
@@ -484,7 +459,6 @@ local function findCraftObj(it)
     end
   end
 
-  gc()
   if computer.freeMemory() < 49152 then
     return nil
   end
@@ -512,15 +486,10 @@ local function findCraftObj(it)
         end
       end
       raw[i] = nil
-      if i % 80 == 0 then
-        os.sleep(0)
-        if computer.freeMemory() < 32768 then gc() end
-      end
+      if i % 50 == 0 then os.sleep(0) end
     end
   end
 
-  raw = nil
-  gc()
   return found
 end
 
@@ -1296,7 +1265,6 @@ local function handleTouch(x, y)
               it.nextCheck = 0
               scanOneItem(it)
             end
-            gc()
             logMsg("Данные МЭ обновлены (ОЗУ: " .. freeRamPct() .. "%)", "ACC")
             dirtyList = true; dirtyHeader = true; dirtyTabs = true
           end
@@ -1381,7 +1349,7 @@ local function handleTouch(x, y)
   end
 end
 
--------------------- ГЛАВНЫЙ ЦИКЛ (10Hz БЕЗ ЛАГОВ И УТЕЧЕК) --------------------
+-------------------- ГЛАВНЫЙ ЦИКЛ --------------------
 local function main()
   term.clear()
   loadData()
@@ -1440,11 +1408,6 @@ local function main()
     end
 
     local now = computer.uptime()
-
-    if now - lastGcTime >= 15.0 then
-      checkMemory()
-      lastGcTime = now
-    end
 
     if now - lastStatTime >= 3.0 then
       refreshPowerAndCpus()
