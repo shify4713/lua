@@ -4,10 +4,10 @@
   Подключение: Компьютер + Адаптер <-> МЭ Интерфейс
   Возможности:
     - Неблокирующий 10Hz цикл: интерфейс НИКОГДА не зависает и не теряет клики
-    - Фоновая индексация шаблонов по 25 шт/тик (без os.sleep и фризов)
+    - Фоновая индексация шаблонов по 25 шт/тик с диагностикой в журнале
+    - Поиск шаблонов по exact ID, mod:item, короткому имени и label
     - Поддержка всех форматов AE2 API: getItemDetail / requestCrafting +
       getItemsInNetwork / getCraftables ({name, damage} и {id, dmg})
-    - Точная диагностика: разделяет "Нет шаблона" и "Нет ресов / занят ЦП"
     - Настройка Цели (Target), Пачки (Batch), Приоритета (ВЫС/НОРМ/НИЗ), резерва ЦП и порога энергии
     - Добавление предметов через слот МЭ Интерфейса (+ ИНТЕРФЕЙС) или по ID (+ ПО ID)
 ]]
@@ -74,8 +74,7 @@ local aeKind = "Отключено"
 local aePower = { pct = 100 }
 local aeCpus = {}
 
--- Инкрементальный кеш шаблонов (без фризов)
-local craftMap = {}        -- "name@dmg" и "name@any" -> craftable
+local craftMap = {}
 local craftIndexState = {
   active = false,
   done   = false,
@@ -83,6 +82,7 @@ local craftIndexState = {
   keys   = {},
   pos    = 1,
   total  = 0,
+  indexed = 0,
 }
 
 local scanIdx = 1
@@ -286,9 +286,21 @@ end
 
 -------------------- ФОНОВЫЙ ИНДЕКСАТОР ШАБЛОНОВ (БЕЗ ЛАГОВ) --------------------
 local function startPatternIndex()
-  if not ae or ae.getCraftables == nil then return end
-  local raw = safe(ae.getCraftables)
-  if type(raw) ~= "table" then return end
+  if not ae then return end
+  if ae.getCraftables == nil then
+    if ae.requestCrafting ~= nil then
+      logMsg("Режим OpenPeripheral (requestCrafting)", "ACC")
+    else
+      logMsg("ОШИБКА: у интерфейса нет getCraftables!", "ERR")
+    end
+    return
+  end
+
+  local ok, raw = pcall(ae.getCraftables)
+  if not ok or type(raw) ~= "table" then
+    logMsg("getCraftables -> " .. tostring(type(raw)) .. " " .. tostring(raw), "ERR")
+    return
+  end
 
   local keys = {}
   local len = tblLen(raw)
@@ -304,13 +316,15 @@ local function startPatternIndex()
 
   craftMap = {}
   craftIndexState = {
-    active = (#keys > 0),
-    done   = (#keys == 0),
-    raw    = raw,
-    keys   = keys,
-    pos    = 1,
-    total  = #keys,
+    active  = (#keys > 0),
+    done    = (#keys == 0),
+    raw     = raw,
+    keys    = keys,
+    pos     = 1,
+    total   = #keys,
+    indexed = 0,
   }
+  logMsg("Найдено схем в МЭ: " .. #keys .. " (индексация...)", "ACC")
   dirtyHeader = true
 end
 
@@ -322,14 +336,22 @@ local function stepPatternIndex()
   for i = st.pos, endPos do
     local c = st.raw[st.keys[i]]
     if (type(c) == "table" or type(c) == "userdata") and c.getItemStack ~= nil then
-      local s = safe(c.getItemStack)
+      local s = safe(c.getItemStack) or safe(c.getItemStack, c)
       if type(s) == "table" then
         local name = s.name or s.id
         if name then
+          st.indexed = st.indexed + 1
           local dmg = math.floor(tonumber(s.damage or s.dmg) or 0)
           craftMap[itemKey(name, dmg)] = c
           if not craftMap[itemKey(name, -1)] then
             craftMap[itemKey(name, -1)] = c
+          end
+          local short = tostring(name):match(":(.+)$")
+          if short and not craftMap[itemKey(short, -1)] then
+            craftMap[itemKey(short, -1)] = c
+          end
+          if s.label and not craftMap["LBL:" .. tostring(s.label)] then
+            craftMap["LBL:" .. tostring(s.label)] = c
           end
         end
       end
@@ -342,12 +364,11 @@ local function stepPatternIndex()
     st.done = true
     st.raw = nil
     st.keys = {}
-    -- Сбросим флаги warned, чтобы предметы сразу попробовали крафт после индексации
     for _, it in ipairs(items) do
       it.warned = false
       it.nextCheck = 0
     end
-    logMsg("Индекс шаблонов готов (" .. st.total .. " шт.)", "ACC")
+    logMsg("Индекс готов: " .. st.indexed .. " / " .. st.total .. " схем", "OK")
     dirtyHeader = true
     dirtyList = true
   end
@@ -397,7 +418,6 @@ end
 local function queryItemQty(name, dmg)
   if not ae then return 0 end
 
-  -- Способ 1: getItemDetail({id, dmg}) (как в Singularity.txt)
   if ae.getItemDetail ~= nil then
     local ok, data = pcall(ae.getItemDetail, { id = name, dmg = dmg })
     if ok and data and data.all ~= nil then
@@ -408,7 +428,6 @@ local function queryItemQty(name, dmg)
     end
   end
 
-  -- Способ 2: все варианты фильтра для getItemsInNetwork
   if ae.getItemsInNetwork ~= nil then
     local filters = {
       { name = name, damage = dmg },
@@ -482,20 +501,22 @@ local function scanOneItem(it)
 end
 
 -------------------- ДВИЖОК ЗАКАЗА КРАФТА --------------------
-local function findCraftObj(name, dmg)
-  -- 1. Быстрый поиск в инкрементальном кеше
-  local cached = craftMap[itemKey(name, dmg)] or craftMap[itemKey(name, -1)]
+local function findCraftObj(it)
+  local short = tostring(it.name):match(":(.+)$")
+  local cached = craftMap[itemKey(it.name, it.dmg)]
+              or craftMap[itemKey(it.name, -1)]
+              or (short and craftMap[itemKey(short, -1)])
+              or craftMap["LBL:" .. tostring(it.label)]
   if cached then return cached end
 
-  -- 2. Все варианты точечного фильтра getCraftables
   if ae.getCraftables ~= nil then
     local filters = {
-      { name = name, damage = dmg },
-      { id = name, dmg = dmg },
+      { name = it.name, damage = it.dmg },
+      { id = it.name, dmg = it.dmg },
     }
-    if dmg == 0 then
-      filters[#filters + 1] = { name = name }
-      filters[#filters + 1] = { id = name }
+    if it.dmg == 0 then
+      filters[#filters + 1] = { name = it.name }
+      filters[#filters + 1] = { id = it.name }
     end
     for _, f in ipairs(filters) do
       local res = safe(ae.getCraftables, f)
@@ -515,7 +536,6 @@ local function dispatchCraft(it, amount, freeCpus)
   if not ae then return false end
   local now = computer.uptime()
 
-  -- Путь 1: прямой requestCrafting({id, dmg}, amount) (OpenPeripheral / Singularity)
   if ae.requestCrafting ~= nil then
     local ok, res = pcall(ae.requestCrafting, { id = it.name, dmg = it.dmg }, amount)
     if ok and res then
@@ -531,8 +551,7 @@ local function dispatchCraft(it, amount, freeCpus)
     end
   end
 
-  -- Путь 2: стандартный OC AE2 craftObj.request()
-  local craftObj = findCraftObj(it.name, it.dmg)
+  local craftObj = findCraftObj(it)
   if craftObj and craftObj.request ~= nil then
     it.warned = false
     local cpuName = freeCpus and freeCpus[1]
@@ -542,6 +561,9 @@ local function dispatchCraft(it, amount, freeCpus)
     end
     if not ok or not res then
       ok, res, errReason = pcall(function() return craftObj.request(amount) end)
+    end
+    if not ok then
+      ok, res, errReason = pcall(function() return craftObj:request(amount) end)
     end
 
     if ok and res then
@@ -572,7 +594,6 @@ local function dispatchCraft(it, amount, freeCpus)
     end
   end
 
-  -- Если индексация ещё не завершена, просто подождём её без ложной ошибки
   if craftIndexState.active then
     it.nextCheck = now + 2
     return false
@@ -876,7 +897,7 @@ local function drawSidebar()
   if sy > LIST_Y + 9 then
     drawText(sx + 1, sy, string.rep("─", SIDE_W - 3), C.BORDER, C.PANEL)
     drawText(sx + 1, sy + 1, string.format("Мост: %s", trunc(aeKind, SIDE_W - 9)), C.MUTED, C.PANEL)
-    drawText(sx + 1, sy + 2, string.format("Резерв ЦП:%d  Макс:%d", cfg.reserveCpus, cfg.maxConcurrent), C.MUTED, C.PANEL)
+    drawText(sx + 1, sy + 2, string.format("Схем:%d  Резерв ЦП:%d", craftIndexState.indexed, cfg.reserveCpus), C.MUTED, C.PANEL)
   end
 end
 
@@ -1419,7 +1440,6 @@ local function main()
       break
     end
 
-    -- Неблокирующая индексация шаблонов (25 шт. за тик, 0 лагов)
     if craftIndexState.active then
       stepPatternIndex()
     end
