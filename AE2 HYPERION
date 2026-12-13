@@ -2,15 +2,14 @@
   AE2 HYPERION // Autonomous Auto-Crafting Core for OpenComputers
   Target: Minecraft 1.7.10 / OpenOS 1.6.1 / Lua 5.2 / AE2
   Hardware: Computer + Adapter <-> ME Interface
-  Features:
-    - Instant UI boot (zero startup hang; never calls unfiltered getItemsInNetwork on huge ME)
-    - Adapter + ME Interface priority discovery (supports callable-table OC proxies)
-    - Direct Interface slot reader (getStackInSlot 1..18 + optional Inventory Controller)
-    - Lightweight filtered per-item AE2 queries (zero RAM spike on huge ME networks)
-    - Smart Craft Engine: Priority tiers (HIGH/NORM/LOW), % deficit sorting, CPU reservation,
-      min AE energy brownout protection, immediate cancel detection & timeout recovery
-    - Rich T3 Split-Pane GUI (Item Matrix + Live Inspector Sidebar) & adaptive T2 layout
-    - Non-blocking Modals with clickable Save/Close buttons (no Esc needed!)
+  Architecture:
+    - Non-blocking 10Hz event loop: UI clicks/keys ALWAYS respond immediately
+    - Incremental O(1) background scanner: checks 1 item per step (zero lag spikes on huge ME)
+    - Smart Craft Scheduler: Priority tiers (HI/NM/LO), % deficit sorting, CPU reservation,
+      min AE energy brownout protection, 30s missing-pattern cooldown, cancel detection
+    - Zero full-network getItemsInNetwork() or getCraftables() calls in background loop
+    - Crisp ASCII + CP437 Box-Drawing T2/T3 GPU GUI (no unsupported '?' Unicode glyphs)
+    - Non-blocking Modals with clickable Save/Close buttons (no Esc needed)
     - Persistent config & database (/home/hyperion_ac.dat)
 ]]
 
@@ -39,7 +38,6 @@ local DATA_FILE = "/home/hyperion_ac.dat"
 local C = {
   BG        = 0x07090F,
   PANEL     = 0x0F131E,
-  PANEL2    = 0x141A29,
   HEADER    = 0x111726,
   BORDER    = 0x24304A,
   BORDER_HI = 0x00E5CC,
@@ -52,13 +50,12 @@ local C = {
   WARN      = 0xFFB84D,
   ERR       = 0xFF4D6D,
   BTN       = 0x182033,
-  BTN_HI    = 0x212D47,
 }
 
 -------------------- DEFAULT CONFIG & STATE --------------------
 local cfg = {
-  scanInterval  = 10,   -- seconds between ME inventory scans
-  craftInterval = 2,    -- seconds between craft dispatch ticks
+  scanInterval  = 10,   -- full cycle target (seconds)
+  craftInterval = 2,    -- seconds between craft dispatch attempts
   maxConcurrent = 6,    -- max simultaneous auto-craft tasks
   reserveCpus   = 1,    -- always keep N CPUs free for manual player crafts
   minPowerPct   = 10,   -- pause auto-crafting if AE2 stored power < N%
@@ -79,10 +76,10 @@ local aeKind = "Disconnected"
 local aePower = { stored = 0, max = 1, pct = 100 }
 local aeCpus = {}
 local craftablesCache = {}
-local craftablesMap = {}
-local lastCraftablesScan = 0
 
-local lastScanTime = 0
+local scanIdx = 1
+local lastStatTime = 0
+local lastScanStep = 0
 local lastCraftTime = 0
 local uiDirty = true
 local fullRedraw = true
@@ -124,8 +121,8 @@ local function trunc(str, maxLen)
   str = tostring(str or "")
   if maxLen <= 0 then return "" end
   if unicode.len(str) <= maxLen then return str end
-  if maxLen == 1 then return "…" end
-  return unicode.sub(str, 1, maxLen - 1) .. "…"
+  if maxLen == 1 then return "." end
+  return unicode.sub(str, 1, maxLen - 1) .. "~"
 end
 
 local function padR(str, len)
@@ -142,10 +139,6 @@ local function fmtNum(n)
   elseif n >= 10000 then return string.format("%.1fk", n / 1e3)
   end
   return tostring(n)
-end
-
-local function itemKey(name, dmg)
-  return tostring(name or "?") .. "@" .. tostring(math.floor(tonumber(dmg) or 0))
 end
 
 local function logMsg(txt, lvl)
@@ -206,6 +199,7 @@ local function loadData()
         it.is_waiting = false
         it.craft_task = nil
         it.warned = false
+        it.nextCheck = 0
       end
     end
     if type(data.running) == "boolean" then
@@ -293,7 +287,7 @@ local function readInterfaceSlot()
 end
 
 local function refreshPowerAndCpus()
-  if not ae then return end
+  if not ensureAE() then return end
   local stored = tonumber(safe(ae.getStoredPower))
   local maxP   = tonumber(safe(ae.getMaxStoredPower))
   if stored and maxP and maxP > 0 then
@@ -321,66 +315,13 @@ local function refreshPowerAndCpus()
     end)
   end
   aeCpus = list
-end
-
-local function refreshCraftables(force)
-  if not ae then return end
-  local now = computer.uptime()
-  if not force and (now - lastCraftablesScan) < 60 and #craftablesCache > 0 then
-    return
-  end
-  lastCraftablesScan = now
-  local raw = safe(ae.getCraftables)
-  if type(raw) ~= "table" then return end
-
-  local newList = {}
-  local newMap = {}
-  local seen = {}
-  local count = 0
-
-  iterTable(raw, function(c)
-    count = count + 1
-    if count % 25 == 0 then os.sleep(0) end
-    if (type(c) == "table" or type(c) == "userdata") and c.getItemStack ~= nil then
-      local s = safe(c.getItemStack)
-      if type(s) == "table" then
-        local name = s.name or s.id
-        if name then
-          local dmg = math.floor(tonumber(s.damage or s.dmg) or 0)
-          local key = itemKey(name, dmg)
-          newMap[key] = c
-          if not newMap[itemKey(name, -1)] then
-            newMap[itemKey(name, -1)] = c
-          end
-          if not seen[key] then
-            seen[key] = true
-            local label = s.label or s.displayName or name
-            newList[#newList + 1] = {
-              name  = name,
-              dmg   = dmg,
-              label = tostring(label),
-              mod   = tostring(name):match("^([^:]+)") or "?",
-            }
-          end
-        end
-      end
-    end
-  end)
-
-  table.sort(newList, function(a, b)
-    return unicode.lower(a.label) < unicode.lower(b.label)
-  end)
-
-  craftablesCache = newList
-  craftablesMap = newMap
+  uiDirty = true
 end
 
 local function queryItemQty(name, dmg)
   local res = safe(ae.getItemsInNetwork, { name = name, damage = dmg })
-  if type(res) ~= "table" or tblLen(res) == 0 then
-    if dmg == 0 then
-      res = safe(ae.getItemsInNetwork, { name = name })
-    end
+  if (type(res) ~= "table" or tblLen(res) == 0) and dmg == 0 then
+    res = safe(ae.getItemsInNetwork, { name = name })
   end
   local qty = 0
   if type(res) == "table" then
@@ -397,47 +338,39 @@ local function queryItemQty(name, dmg)
   return qty
 end
 
-local function updateInventory()
-  if not ensureAE() then return end
-  refreshPowerAndCpus()
-  if #items == 0 then
-    uiDirty = true
-    return
-  end
-
+-- Incremental 1-item-per-step scanner (never freezes UI!)
+local function scanOneItem(it)
+  if not it or not ensureAE() then return end
   local now = computer.uptime()
+  local qty = queryItemQty(it.name, it.dmg)
   local changed = false
 
-  for _, it in ipairs(items) do
-    local qty = queryItemQty(it.name, it.dmg)
+  if it.current ~= qty then
+    it.current = qty
+    changed = true
+  end
 
-    if it.current ~= qty then
-      it.current = qty
-      changed = true
-    end
-
-    if it.is_waiting then
-      local done = false
-      if it.craft_task then
-        local ok1, d = pcall(function() return it.craft_task.isDone and it.craft_task.isDone() end)
-        local ok2, c = pcall(function() return it.craft_task.isCanceled and it.craft_task.isCanceled() end)
-        if (ok1 and d) or (ok2 and c) then
-          done = true
-        end
-      else
-        if it.current >= (it.wait_qty or 0) + (it.last_batch or 0) or it.current >= it.target then
-          done = true
-        end
-      end
-      if now > (it.wait_timeout or 0) then
+  if it.is_waiting then
+    local done = false
+    if it.craft_task then
+      local ok1, d = pcall(function() return it.craft_task.isDone and it.craft_task.isDone() end)
+      local ok2, c = pcall(function() return it.craft_task.isCanceled and it.craft_task.isCanceled() end)
+      if (ok1 and d) or (ok2 and c) then
         done = true
-        logMsg("Timeout reset: " .. trunc(it.label, 18), "WARN")
       end
-      if done then
-        it.is_waiting = false
-        it.craft_task = nil
-        changed = true
+    else
+      if it.current >= (it.wait_qty or 0) + (it.last_batch or 0) or it.current >= it.target then
+        done = true
       end
+    end
+    if now > (it.wait_timeout or 0) then
+      done = true
+      logMsg("Timeout reset: " .. trunc(it.label, 18), "WARN")
+    end
+    if done then
+      it.is_waiting = false
+      it.craft_task = nil
+      changed = true
     end
   end
 
@@ -445,7 +378,8 @@ local function updateInventory()
 end
 
 -------------------- CRAFT DISPATCH ENGINE --------------------
-local function findCraftObj(name, dmg)
+-- Fast filtered lookup ONLY (never scans full network in background)
+local function findCraftObjFast(name, dmg)
   local filtered = safe(function() return ae.getCraftables({ name = name, damage = dmg }) end)
   if type(filtered) == "table" and filtered[1] then
     local c = filtered[1]
@@ -453,17 +387,27 @@ local function findCraftObj(name, dmg)
       return c
     end
   end
-  refreshCraftables(false)
-  return craftablesMap[itemKey(name, dmg)] or craftablesMap[itemKey(name, -1)]
+  if dmg == 0 then
+    local filtered2 = safe(function() return ae.getCraftables({ name = name }) end)
+    if type(filtered2) == "table" and filtered2[1] then
+      local c = filtered2[1]
+      if (type(c) == "table" or type(c) == "userdata") and c.request ~= nil then
+        return c
+      end
+    end
+  end
+  return nil
 end
 
 local function dispatchCraft(it, amount, freeCpus)
-  local craftObj = findCraftObj(it.name, it.dmg)
+  local now = computer.uptime()
+  local craftObj = findCraftObjFast(it.name, it.dmg)
   if not craftObj then
     if not it.warned then
-      logMsg("No AE2 pattern: " .. trunc(it.label, 20), "ERR")
+      logMsg("No AE2 pattern: " .. trunc(it.label, 22), "ERR")
       it.warned = true
     end
+    it.nextCheck = now + 30 -- 30s cooldown before rechecking missing pattern
     return false
   end
   it.warned = false
@@ -481,7 +425,8 @@ local function dispatchCraft(it, amount, freeCpus)
     if type(res) == "table" or type(res) == "userdata" then
       local okC, canceled = pcall(function() return res.isCanceled and res.isCanceled() end)
       if okC and canceled then
-        logMsg("Craft canceled (mats/CPU): " .. trunc(it.label, 18), "WARN")
+        logMsg("Canceled (mats/CPU): " .. trunc(it.label, 20), "WARN")
+        it.nextCheck = now + 15
         return false
       end
       it.craft_task = res
@@ -492,23 +437,20 @@ local function dispatchCraft(it, amount, freeCpus)
     it.is_waiting = true
     it.wait_qty = it.current
     it.last_batch = amount
-    it.wait_timeout = computer.uptime() + cfg.craftTimeout
+    it.wait_timeout = now + cfg.craftTimeout
     logMsg(string.format("Craft +%d %s", amount, trunc(it.label, 22)), "OK")
     uiDirty = true
     return true
   else
-    logMsg("CPU/Material busy: " .. trunc(it.label, 20), "WARN")
+    logMsg("CPU/Mats busy: " .. trunc(it.label, 20), "WARN")
+    it.nextCheck = now + 10
     return false
   end
 end
 
 local function processCraft()
   if not running or not ensureAE() then return end
-  refreshPowerAndCpus()
-
-  if aePower.pct < cfg.minPowerPct then
-    return
-  end
+  if aePower.pct < cfg.minPowerPct then return end
 
   local activeCount = 0
   for _, it in ipairs(items) do
@@ -526,9 +468,10 @@ local function processCraft()
   local usableCpus = #freeCpus - cfg.reserveCpus
   if usableCpus <= 0 then return end
 
+  local now = computer.uptime()
   local candidates = {}
   for _, it in ipairs(items) do
-    if not it.paused and not it.is_waiting and it.current < it.target then
+    if not it.paused and not it.is_waiting and it.current < it.target and now >= (it.nextCheck or 0) then
       candidates[#candidates + 1] = it
     end
   end
@@ -542,15 +485,11 @@ local function processCraft()
     return ra < rb
   end)
 
-  for _, it in ipairs(candidates) do
-    if activeCount >= cfg.maxConcurrent or usableCpus <= 0 then break end
-    local need = math.min(it.batch, it.target - it.current)
-    if need > 0 then
-      if dispatchCraft(it, need, freeCpus) then
-        activeCount = activeCount + 1
-        usableCpus = usableCpus - 1
-      end
-    end
+  -- Dispatch at most 1 craft per tick to keep UI 100% responsive
+  local it = candidates[1]
+  local need = math.min(it.batch, it.target - it.current)
+  if need > 0 then
+    dispatchCraft(it, need, freeCpus)
   end
 end
 
@@ -665,16 +604,16 @@ local sideRegions = {}
 -------------------- RENDERING --------------------
 local function drawHeader()
   fillRect(1, 1, W, HEADER_H, " ", C.TEXT, C.HEADER)
-  drawText(1, 3, string.rep("━", W), C.BORDER, C.HEADER)
+  drawText(1, 3, string.rep("═", W), C.BORDER, C.HEADER)
 
   local compact = (W < 96)
-  drawText(2, 2, "◆", C.ACCENT, C.HEADER)
-  drawText(4, 2, compact and "HYPERION" or "AE2 HYPERION", C.TEXT, C.HEADER)
+  drawText(2, 2, "::", C.ACCENT, C.HEADER)
+  drawText(5, 2, compact and "HYPERION" or "AE2 HYPERION", C.TEXT, C.HEADER)
 
   local aeCol = ae and C.OK or C.ERR
-  drawText(compact and 14 or 18, 2, ae and "● AE2" or "○ NO AE2", aeCol, C.HEADER)
+  drawText(compact and 15 or 19, 2, ae and "[AE2 OK]" or "[NO AE2]", aeCol, C.HEADER)
 
-  local pwrX = compact and 22 or 28
+  local pwrX = compact and 25 or 29
   drawText(pwrX, 2, "PWR", C.MUTED, C.HEADER)
   if not compact then
     drawProgressBar(pwrX + 4, 2, 6, aePower.pct, aePower.pct < cfg.minPowerPct and C.ERR or C.OK, C.HEADER)
@@ -685,21 +624,21 @@ local function drawHeader()
 
   local busyCpus = 0
   for _, c in ipairs(aeCpus) do if c.busy then busyCpus = busyCpus + 1 end end
-  local cpuX = compact and 32 or 45
+  local cpuX = compact and 35 or 46
   drawText(cpuX, 2, string.format("CPU:%d/%d", busyCpus, #aeCpus), C.ACCENT2, C.HEADER)
 
   if not compact then
     local waitCount = 0
     for _, it in ipairs(items) do if it.is_waiting then waitCount = waitCount + 1 end end
-    drawText(57, 2, string.format("JOBS:%d/%d", waitCount, cfg.maxConcurrent), C.TEXT, C.HEADER)
+    drawText(58, 2, string.format("JOBS:%d/%d", waitCount, cfg.maxConcurrent), C.TEXT, C.HEADER)
   end
 
-  local runTxt = running and " ▶ RUNNING " or " ■ STANDBY "
-  if running and aePower.pct < cfg.minPowerPct then runTxt = " ! LOW PWR " end
+  local runTxt = running and " [> RUNNING] " or " [= STANDBY] "
+  if running and aePower.pct < cfg.minPowerPct then runTxt = " [! LOW PWR] " end
   local runBg = (running and aePower.pct >= cfg.minPowerPct) and C.OK or C.ERR
-  drawText(W - 35, 2, runTxt, C.BG, runBg)
-  drawText(W - 22, 2, " ⚙ SETTINGS ", C.TEXT, C.BTN)
-  drawText(W - 9, 2, " ✕ EXIT ", C.ERR, C.BTN)
+  drawText(W - 36, 2, runTxt, C.BG, runBg)
+  drawText(W - 22, 2, " [SETTINGS] ", C.TEXT, C.BTN)
+  drawText(W - 9, 2, " [X EXIT] ", C.ERR, C.BTN)
 end
 
 local function drawTabBar()
@@ -743,20 +682,22 @@ local function drawSidebar()
 
   local it = selectedIdx and items[selectedIdx]
   if not it then
-    drawText(sx + 1, LIST_Y + 3, "Select an item in the", C.MUTED, C.PANEL)
-    drawText(sx + 1, LIST_Y + 4, "matrix to inspect details", C.MUTED, C.PANEL)
-    drawText(sx + 1, LIST_Y + 5, "and quick actions.", C.MUTED, C.PANEL)
+    drawText(sx + 1, LIST_Y + 3, "Click an item in the list", C.MUTED, C.PANEL)
+    drawText(sx + 1, LIST_Y + 4, "to inspect details &", C.MUTED, C.PANEL)
+    drawText(sx + 1, LIST_Y + 5, "quick actions.", C.MUTED, C.PANEL)
   else
     local y = LIST_Y + 2
     drawText(sx + 1, y, trunc(it.label, SIDE_W - 3), C.TEXT, C.PANEL); y = y + 1
     drawText(sx + 1, y, trunc(it.name .. ":" .. (it.dmg or 0), SIDE_W - 3), C.MUTED, C.PANEL); y = y + 2
 
     local pct = (it.target > 0) and math.min(100, math.floor((it.current / it.target) * 100)) or 100
-    drawText(sx + 1, y, string.format("Stock : %s / %s (%d%%)", fmtNum(it.current), fmtNum(it.target), pct), C.ACCENT, C.PANEL); y = y + 1
+    drawText(sx + 1, y, string.format("Stock  : %s / %s (%d%%)", fmtNum(it.current), fmtNum(it.target), pct), C.ACCENT, C.PANEL); y = y + 1
     drawProgressBar(sx + 1, y, SIDE_W - 4, pct, pct >= 100 and C.OK or C.ACCENT2, C.PANEL); y = y + 2
 
+    local deficit = math.max(0, it.target - it.current)
     local prioNames = { "HIGH", "NORM", "LOW" }
-    drawText(sx + 1, y, string.format("Batch : %d   Prio: %s", it.batch, prioNames[it.prio or 2]), C.TEXT, C.PANEL); y = y + 2
+    drawText(sx + 1, y, string.format("Need   : %s   Batch: %d", fmtNum(deficit), it.batch), C.TEXT, C.PANEL); y = y + 1
+    drawText(sx + 1, y, string.format("Prio   : %s", prioNames[it.prio or 2]), C.ACCENT2, C.PANEL); y = y + 2
 
     if y + 2 < LIST_Y + LIST_H then
       drawText(sx + 1, y, " [ +50% TGT ] ", C.OK, C.BTN)
@@ -769,8 +710,8 @@ local function drawSidebar()
   local sy = LIST_Y + LIST_H - 3
   if sy > LIST_Y + 7 then
     drawText(sx + 1, sy, string.rep("─", SIDE_W - 3), C.BORDER, C.PANEL)
-    drawText(sx + 1, sy + 1, string.format("Interface: %s", trunc(aeKind, SIDE_W - 14)), C.MUTED, C.PANEL)
-    drawText(sx + 1, sy + 2, string.format("Reserve CPUs: %d  MaxJobs: %d", cfg.reserveCpus, cfg.maxConcurrent), C.MUTED, C.PANEL)
+    drawText(sx + 1, sy + 1, string.format("Adapter: %s", trunc(aeKind, SIDE_W - 12)), C.MUTED, C.PANEL)
+    drawText(sx + 1, sy + 2, string.format("ResvCPU:%d  MaxJobs:%d", cfg.reserveCpus, cfg.maxConcurrent), C.MUTED, C.PANEL)
   end
 end
 
@@ -810,7 +751,7 @@ local function drawItemList()
   local hdr = "  " .. padR("PRIO", 5) .. padR("ITEM NAME", nameW) .. padR("STOCK / TARGET", 16) .. padR("PROGRESS", 12) .. padR("BATCH", 8) .. "STATUS"
   drawText(1, LIST_Y, padR(hdr, MAIN_W), C.MUTED, C.BG)
 
-  local prioLabels = { "▲HI ", "●NM ", "▼LO " }
+  local prioLabels = { "HI  ", "NM  ", "LO  " }
   local prioCols   = { C.ERR, C.ACCENT2, C.MUTED }
 
   for r = 1, rows do
@@ -825,7 +766,7 @@ local function drawItemList()
 
       local x = 2
       local p = it.prio or 2
-      drawText(x, y, prioLabels[p] or "●NM ", prioCols[p] or C.TEXT, bg)
+      drawText(x, y, prioLabels[p] or "NM  ", prioCols[p] or C.TEXT, bg)
       x = x + 5
 
       drawText(x, y, padR(it.label, nameW - 1), isSel and C.ACCENT or C.TEXT, bg)
@@ -945,7 +886,7 @@ local function drawModal()
     local my = math.floor((H - mh) / 2)
     drawBox(mx, my, mw, mh, "HYPERION SETTINGS", C.BORDER_HI, C.PANEL)
     local fields = {
-      { key = "scanInterval",  label = "Scan Interval (sec)",     step = 1,  min = 2 },
+      { key = "scanInterval",  label = "Scan Cycle (sec)",        step = 1,  min = 2 },
       { key = "craftInterval", label = "Craft Tick (sec)",        step = 1,  min = 1 },
       { key = "maxConcurrent", label = "Max Concurrent Crafts",   step = 1,  min = 1 },
       { key = "reserveCpus",   label = "Reserve Free CPUs",       step = 1,  min = 0 },
@@ -1006,14 +947,79 @@ local function filterBrowser()
   modal.scroll = 1
 end
 
+-- Interactive scan with live progress & cancel support
+local function scanCraftablesInteractive()
+  if not ensureAE() then return end
+  local mw = math.min(54, W - 6)
+  local mh = 6
+  local mx = math.floor((W - mw) / 2)
+  local my = math.floor((H - mh) / 2)
+  drawBox(mx, my, mw, mh, "SCANNING AE2 PATTERNS", C.BORDER_HI, C.PANEL)
+  drawText(mx + 2, my + 2, "Fetching pattern list from ME...", C.TEXT, C.PANEL)
+  drawText(mx + 2, my + 4, "Click anywhere or press Space to stop", C.MUTED, C.PANEL)
+
+  local raw = safe(ae.getCraftables)
+  if type(raw) ~= "table" then return end
+
+  local total = tblLen(raw)
+  local newList = {}
+  local seen = {}
+  local count = 0
+
+  local function processOne(c)
+    count = count + 1
+    if (type(c) == "table" or type(c) == "userdata") and c.getItemStack ~= nil then
+      local s = safe(c.getItemStack)
+      if type(s) == "table" then
+        local name = s.name or s.id
+        if name then
+          local dmg = math.floor(tonumber(s.damage or s.dmg) or 0)
+          local key = name .. "@" .. dmg
+          if not seen[key] then
+            seen[key] = true
+            local label = s.label or s.displayName or name
+            newList[#newList + 1] = {
+              name = name, dmg = dmg,
+              label = tostring(label),
+              mod = tostring(name):match("^([^:]+)") or "?",
+            }
+          end
+        end
+      end
+    end
+    if count % 25 == 0 then
+      drawText(mx + 2, my + 2, padR(string.format("Loaded %d / %s patterns...", count, total > 0 and tostring(total) or "?"), mw - 4), C.ACCENT, C.PANEL)
+      local ev = event.pull(0)
+      if ev == "touch" or ev == "key_down" then return true end
+    end
+    return false
+  end
+
+  if total > 0 then
+    for i = 1, total do
+      if raw[i] ~= nil and processOne(raw[i]) then break end
+    end
+  else
+    for k, c in pairs(raw) do
+      if k ~= "n" and processOne(c) then break end
+    end
+  end
+
+  table.sort(newList, function(a, b)
+    return unicode.lower(a.label) < unicode.lower(b.label)
+  end)
+  craftablesCache = newList
+  fullRedraw = true
+end
+
 local function openBrowser()
   if not ensureAE() then
     logMsg("AE2 not connected!", "ERR")
     return
   end
-  logMsg("Scanning AE2 craftables...", "ACC")
-  renderUI()
-  refreshCraftables(true)
+  if #craftablesCache == 0 then
+    scanCraftablesInteractive()
+  end
   modal = {
     kind = "BROWSER",
     query = "",
@@ -1037,14 +1043,16 @@ local function addItemFlow(name, dmg, defLabel)
     local target = math.max(1, math.floor(tonumber(tVal) or 64))
     openPrompt("ADD ITEM (2/2)", "Batch size per craft:", tostring(math.min(16, target)), function(bVal)
       local batch = math.max(1, math.floor(tonumber(bVal) or 16))
-      items[#items + 1] = {
+      local newIt = {
         name = name, dmg = dmg or 0, label = defLabel,
         target = target, batch = batch, prio = 2, paused = false, current = 0,
+        nextCheck = 0,
       }
+      items[#items + 1] = newIt
       selectedIdx = #items
       saveData()
       logMsg("Added: " .. trunc(defLabel, 24), "OK")
-      updateInventory()
+      scanOneItem(newIt)
     end)
   end)
 end
@@ -1197,6 +1205,7 @@ local function triggerAction(id)
         openPrompt("EDIT BATCH", "New batch size:", tostring(it.batch), function(bVal)
           local b = tonumber(bVal)
           if b and b >= 1 then it.batch = math.floor(b) end
+          it.nextCheck = 0
           saveData()
           logMsg("Updated: " .. trunc(it.label, 22), "ACC")
         end)
@@ -1206,6 +1215,8 @@ local function triggerAction(id)
         refreshPowerAndCpus()
         local freeCpus = {}
         for _, c in ipairs(aeCpus) do if not c.busy then freeCpus[#freeCpus + 1] = c.name end end
+        it.nextCheck = 0
+        it.warned = false
         dispatchCraft(it, it.batch, freeCpus)
       end
     elseif id == "PAUSE" then
@@ -1229,14 +1240,14 @@ local function handleTouch(x, y)
   if modal then handleModalTouch(x, y); return end
 
   if y >= 1 and y <= HEADER_H then
-    if x >= W - 35 and x <= W - 23 then
+    if x >= W - 36 and x <= W - 24 then
       running = not running
-      if running then lastScanTime = 0; lastCraftTime = 0 end
+      if running then lastCraftTime = 0 end
       saveData()
       logMsg(running and "CORE STARTED" or "CORE PAUSED", running and "OK" or "WARN")
       uiDirty = true
       return
-    elseif x >= W - 22 and x <= W - 10 then
+    elseif x >= W - 22 and x <= W - 11 then
       modal = { kind = "SETTINGS", sel = 1 }
       uiDirty = true
       return
@@ -1304,7 +1315,7 @@ local function handleTouch(x, y)
   end
 end
 
--------------------- MAIN LOOP (SAFE XPCALL) --------------------
+-------------------- MAIN LOOP (10Hz NON-BLOCKING) --------------------
 local function main()
   term.clear()
   loadData()
@@ -1313,14 +1324,13 @@ local function main()
 
   if ensureAE() then
     refreshPowerAndCpus()
-    updateInventory()
     renderUI()
   end
 
   while true do
     if uiDirty then renderUI() end
 
-    local ev, _, a, b, c = event.pull(0.25)
+    local ev, _, a, b, c = event.pull(0.1)
 
     if ev == "touch" then
       handleTouch(a, b)
@@ -1351,7 +1361,7 @@ local function main()
           end)
         elseif b == 28 then
           running = not running
-          if running then lastScanTime = 0; lastCraftTime = 0 end
+          if running then lastCraftTime = 0 end
           saveData()
           logMsg(running and "CORE STARTED" or "CORE PAUSED", running and "OK" or "WARN")
           uiDirty = true
@@ -1374,10 +1384,25 @@ local function main()
     end
 
     local now = computer.uptime()
-    if now - lastScanTime >= cfg.scanInterval then
-      updateInventory()
-      lastScanTime = now
+
+    -- Refresh AE2 power & CPUs every 2.5s
+    if now - lastStatTime >= 2.5 then
+      refreshPowerAndCpus()
+      lastStatTime = now
     end
+
+    -- Incremental 1-item-per-step inventory scan (never blocks UI)
+    if #items > 0 then
+      local stepDelay = math.max(0.25, cfg.scanInterval / #items)
+      if now - lastScanStep >= stepDelay then
+        if scanIdx > #items then scanIdx = 1 end
+        scanOneItem(items[scanIdx])
+        scanIdx = scanIdx + 1
+        lastScanStep = now
+      end
+    end
+
+    -- Non-blocking 1-craft-per-tick scheduler
     if running and (now - lastCraftTime >= cfg.craftInterval) then
       processCraft()
       lastCraftTime = now
