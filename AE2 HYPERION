@@ -56,8 +56,9 @@ local items = {}
 local logs = {}
 local running = false
 local quitRequested = false
-local activeTab = "ВСЕ"   -- ВСЕ | АКТИВ | МАЛО | ПАУЗА | ЦП
-local sortMode = "ПРИОР"  -- ПРИОР | % | ИМЯ
+local viewMode = "MONITOR" -- MONITOR (только в работе) | ITEMS (все предметы и настройка)
+local activeTab = "АКТИВ"  -- АКТИВ | ВСЕ | МАЛО | ПАУЗА | ЦП
+local sortMode = "ПРИОР"   -- ПРИОР | % | ИМЯ
 local searchQuery = ""
 local selectedIdx = nil
 local scroll = 1
@@ -86,6 +87,12 @@ local function safe(fn, ...)
   local ok, a, b = pcall(fn, ...)
   if ok then return a, b end
   return nil
+end
+
+local function cleanLabel(str)
+  str = tostring(str or "")
+  str = str:gsub("§[%da-fk-orA-FK-OR]", ""):gsub("§.", "")
+  return str
 end
 
 local function freeRamPct()
@@ -151,7 +158,7 @@ local function logMsg(txt, lvl)
   elseif lvl == "ERR" then col = C.ERR; tag = "[ОШИБ]"
   elseif lvl == "ACC" then col = C.ACCENT; tag = "[СИСТ]"
   end
-  table.insert(logs, { tag = tag, text = tostring(txt), color = col })
+  table.insert(logs, { tag = tag, text = cleanLabel(txt), color = col })
   if #logs > 8 then table.remove(logs, 1) end
   dirtyLogs = true
 end
@@ -163,7 +170,7 @@ local function saveData()
     cleanItems[#cleanItems + 1] = {
       name    = it.name,
       dmg     = it.dmg or 0,
-      label   = it.label,
+      label   = cleanLabel(it.label),
       target  = it.target or 64,
       batch   = it.batch or 16,
       prio    = it.prio or 2,
@@ -195,6 +202,7 @@ local function loadData()
       items = data.items
       for _, it in ipairs(items) do
         it.dmg = math.floor(tonumber(it.dmg) or 0)
+        it.label = cleanLabel(it.label)
         it.prio = it.prio or 2
         it.current = it.current or 0
         it.is_waiting = false
@@ -326,7 +334,7 @@ local function stackMatchesItem(s, it)
   local sShort  = sn and (tostring(sn):match(":(.+)$") or tostring(sn)) or ""
   if sShort ~= "" and sShort == itShort then return true end
 
-  if it.label and it.label ~= "" and s.label == it.label then return true end
+  if it.label and it.label ~= "" and cleanLabel(s.label) == it.label then return true end
   return false
 end
 
@@ -338,8 +346,8 @@ local function upgradeItemMeta(it, s)
     it.name = sn
     changed = true
   end
-  if s.label and s.label ~= "" and it.label == it.name:match(":(.+)$") or it.label == sn then
-    it.label = tostring(s.label)
+  if s.label and s.label ~= "" and (it.label == it.name:match(":(.+)$") or it.label == sn) then
+    it.label = cleanLabel(s.label)
     changed = true
   end
   if changed then
@@ -637,7 +645,7 @@ local function processCraft()
   end
 end
 
--------------------- ФИЛЬТРЫ И СОРТИРОВКА --------------------
+-------------------- ФИЛЬТРЫ, СОРТИРОВКА И СТРАНИЦЫ --------------------
 local function getCounts()
   local cAll, cAct, cLow, cPau = #items, 0, 0, 0
   for _, it in ipairs(items) do
@@ -740,11 +748,13 @@ local HAS_SIDEBAR = (W >= 112)
 local SIDE_W = HAS_SIDEBAR and 36 or 0
 local MAIN_W = HAS_SIDEBAR and (W - SIDE_W - 1) or W
 
-local TABS = { "ВСЕ", "АКТИВ", "МАЛО", "ПАУЗА", "ЦП" }
+local TABS_MONITOR = { "АКТИВ", "ВСЕ", "ЦП" }
+local TABS_ITEMS   = { "ВСЕ", "АКТИВ", "МАЛО", "ПАУЗА", "ЦП" }
 local hdrRegions  = {}
 local tabRegions  = {}
 local btnRegions  = {}
 local sideRegions = {}
+local lastTotalFiltered = 0
 
 -------------------- ПАНЕЛИ --------------------
 local function drawHeader()
@@ -777,7 +787,7 @@ local function drawHeader()
     for _, it in ipairs(items) do if it.is_waiting then waitCount = waitCount + 1 end end
     drawText(58, 2, string.format("ЗАДАЧ:%d/%d", waitCount, cfg.maxConcurrent), C.TEXT, C.HEADER)
     local ramPct = freeRamPct()
-    drawText(71, 2, string.format("ОЗУ:%d%%", ramPct), ramPct < 20 and C.ERR or C.MUTED, C.HEADER)
+    drawText(71, 2, string.format("СВОБ:%d%%", ramPct), ramPct < 20 and C.ERR or C.MUTED, C.HEADER)
   end
 
   hdrRegions = {}
@@ -810,9 +820,11 @@ local function drawTabBar()
   fillRect(1, TAB_Y, W, 1, " ", C.TEXT, C.BG)
   tabRegions = {}
   local counts = getCounts()
+  local tabList = (viewMode == "MONITOR") and TABS_MONITOR or TABS_ITEMS
   local x = 2
-  for _, t in ipairs(TABS) do
-    local label = string.format(" %s (%d) ", t, counts[t] or 0)
+  for _, t in ipairs(tabList) do
+    local tName = (t == "АКТИВ" and viewMode == "MONITOR") and "В РАБОТЕ" or t
+    local label = string.format(" %s (%d) ", tName, counts[t] or 0)
     local active = (activeTab == t)
     local fg = active and C.BG or C.TEXT
     local bg = active and C.ACCENT or C.BTN
@@ -884,7 +896,7 @@ local function drawSidebar()
   if sy > LIST_Y + 9 then
     drawText(sx + 1, sy, string.rep("─", SIDE_W - 3), C.BORDER, C.PANEL)
     drawText(sx + 1, sy + 1, string.format("Мост: %s", trunc(aeKind, SIDE_W - 9)), C.MUTED, C.PANEL)
-    drawText(sx + 1, sy + 2, string.format("Резерв ЦП:%d  ОЗУ:%d%%", cfg.reserveCpus, freeRamPct()), C.MUTED, C.PANEL)
+    drawText(sx + 1, sy + 2, string.format("Резерв ЦП:%d  Своб:%d%%", cfg.reserveCpus, freeRamPct()), C.MUTED, C.PANEL)
   end
 end
 
@@ -907,12 +919,14 @@ end
 
 local function drawItemList()
   if activeTab == "ЦП" then
+    lastTotalFiltered = 0
     drawCpuView()
     return
   end
 
   local filtered = getFilteredIndices()
   local total = #filtered
+  lastTotalFiltered = total
   local rows = LIST_H - 1
   if scroll > math.max(1, total - rows + 1) then
     scroll = math.max(1, total - rows + 1)
@@ -969,7 +983,11 @@ local function drawItemList()
   end
 
   if total == 0 then
-    drawText(3, LIST_Y + 2, "Список пуст. Положите предмет в МЭ Интерфейс и нажмите [+ ИНТЕРФЕЙС], или [+ ПО ID].", C.MUTED, C.BG)
+    if activeTab == "АКТИВ" and #items > 0 then
+      drawText(3, LIST_Y + 2, "Сейчас ничего не крафтится. Нажмите [ ПРЕДМЕТЫ ] внизу, чтобы открыть весь список.", C.MUTED, C.BG)
+    else
+      drawText(3, LIST_Y + 2, "Список пуст. Положите предмет в МЭ Интерфейс и нажмите [+ ИНТЕРФЕЙС], или [+ ПО ID].", C.MUTED, C.BG)
+    end
   end
   drawSidebar()
 end
@@ -978,26 +996,56 @@ local function drawButtons()
   fillRect(1, BTN_Y - 1, W, BTN_H + 1, " ", C.TEXT, C.BG)
   drawText(1, BTN_Y - 1, string.rep("─", W), C.BORDER, C.BG)
 
-  local btns = {
-    { id = "ADD_SLOT", txt = " + ИНТЕРФЕЙС ", fg = C.OK },
-    { id = "ADD_ID",   txt = " + ПО ID ",     fg = C.ACCENT },
-    { id = "EDIT_TGT", txt = " ЦЕЛЬ ",        fg = C.TEXT },
-    { id = "EDIT_BAT", txt = " ПАЧКА ",       fg = C.ACCENT2 },
-    { id = "CRAFT_1",  txt = " КРАФТ ",       fg = C.OK },
-    { id = "PAUSE",    txt = " ПАУЗА ",       fg = C.WARN },
-    { id = "PRIO",     txt = " ПРИОР. ",      fg = C.ACCENT2 },
-    { id = "DEL",      txt = " УДАЛИТЬ ",     fg = C.ERR },
-  }
+  local btns
+  if viewMode == "MONITOR" then
+    btns = {
+      { id = "TO_ITEMS", txt = string.format(" ПРЕДМЕТЫ (%d) ", #items), fg = C.BG, bg = C.ACCENT },
+      { id = "ADD_SLOT", txt = " + ИНТЕРФЕЙС ", fg = C.OK },
+      { id = "ADD_ID",   txt = " + ПО ID ",     fg = C.ACCENT },
+    }
+  else
+    btns = {
+      { id = "TO_MON",   txt = " < МОНИТОР ",   fg = C.BG, bg = C.ACCENT },
+      { id = "ADD_SLOT", txt = " + ИНТЕРФЕЙС ", fg = C.OK },
+      { id = "ADD_ID",   txt = " + ПО ID ",     fg = C.ACCENT },
+      { id = "EDIT_TGT", txt = " ЦЕЛЬ ",        fg = C.TEXT },
+      { id = "EDIT_BAT", txt = " ПАЧКА ",       fg = C.ACCENT2 },
+      { id = "CRAFT_1",  txt = " КРАФТ ",       fg = C.OK },
+      { id = "PAUSE",    txt = " ПАУЗА ",       fg = C.WARN },
+      { id = "PRIO",     txt = " ПРИОР. ",      fg = C.ACCENT2 },
+      { id = "DEL",      txt = " УДАЛИТЬ ",     fg = C.ERR },
+    }
+  end
 
   btnRegions = {}
   local x = 2
   for _, b in ipairs(btns) do
     local bw = unicode.len(b.txt)
-    if x + bw + 1 <= W then
-      drawText(x, BTN_Y + 1, b.txt, b.fg, C.BTN)
+    if x + bw + 1 <= W - 22 then
+      drawText(x, BTN_Y + 1, b.txt, b.fg, b.bg or C.BTN)
       btnRegions[#btnRegions + 1] = { id = b.id, x1 = x, x2 = x + bw - 1, y1 = BTN_Y, y2 = BTN_Y + 2 }
       x = x + bw + 1
     end
+  end
+
+  -- Блок страниц справа внизу (удобно при 100+ предметах)
+  local rows = math.max(1, LIST_H - 1)
+  local totalPages = math.max(1, math.ceil(math.max(1, lastTotalFiltered) / rows))
+  local curPage = math.min(totalPages, math.floor((scroll - 1) / rows) + 1)
+  local pageTxt = string.format(" Стр.%d/%d ", curPage, totalPages)
+  local prevTxt = " < "
+  local nextTxt = " > "
+
+  local xNext = W - unicode.len(nextTxt) - 1
+  local xPage = xNext - unicode.len(pageTxt)
+  local xPrev = xPage - unicode.len(prevTxt)
+
+  if xPrev > x then
+    drawText(xPrev, BTN_Y + 1, prevTxt, curPage > 1 and C.ACCENT or C.MUTED, C.BTN)
+    btnRegions[#btnRegions + 1] = { id = "PAGE_PREV", x1 = xPrev, x2 = xPrev + unicode.len(prevTxt) - 1, y1 = BTN_Y, y2 = BTN_Y + 2 }
+    drawText(xPage, BTN_Y + 1, pageTxt, C.TEXT, C.PANEL)
+    drawText(xNext, BTN_Y + 1, nextTxt, curPage < totalPages and C.ACCENT or C.MUTED, C.BTN)
+    btnRegions[#btnRegions + 1] = { id = "PAGE_NEXT", x1 = xNext, x2 = xNext + unicode.len(nextTxt) - 1, y1 = BTN_Y, y2 = BTN_Y + 2 }
   end
 end
 
@@ -1066,7 +1114,11 @@ local function renderUI()
   end
   if dirtyHeader then drawHeader(); dirtyHeader = false end
   if dirtyTabs   then drawTabBar(); dirtyTabs = false end
-  if dirtyList   then drawItemList(); dirtyList = false end
+  if dirtyList   then
+    drawItemList()
+    dirtyList = false
+    dirtyBtns = true
+  end
   if dirtyBtns   then drawButtons(); dirtyBtns = false end
   if dirtyLogs   then drawLogs(); dirtyLogs = false end
   if modal       then drawModal() end
@@ -1085,6 +1137,7 @@ local function openPrompt(title, label, initial, onConfirm)
 end
 
 local function addItemFlow(name, dmg, defLabel)
+  defLabel = cleanLabel(defLabel)
   for idx, it in ipairs(items) do
     if it.name == name and (it.dmg or 0) == (dmg or 0) then
       selectedIdx = idx
@@ -1107,7 +1160,7 @@ local function addItemFlow(name, dmg, defLabel)
       saveData()
       logMsg("Добавлен: " .. trunc(defLabel, 24), "OK")
       scanOneItem(newIt)
-      dirtyList = true; dirtyTabs = true
+      dirtyList = true; dirtyTabs = true; dirtyBtns = true
     end)
   end)
 end
@@ -1120,7 +1173,7 @@ local function addFromSlot1()
   end
   local name = stack.name or stack.id
   local dmg = math.floor(tonumber(stack.damage or stack.dmg) or 0)
-  local label = tostring(stack.label or stack.display_name or stack.displayName or name)
+  local label = cleanLabel(stack.label or stack.display_name or stack.displayName or name)
   addItemFlow(name, dmg, label)
 end
 
@@ -1217,7 +1270,24 @@ local function handleModalTouch(x, y)
 end
 
 local function triggerAction(id)
-  if id == "ADD_SLOT" then
+  local rows = math.max(1, LIST_H - 1)
+  if id == "TO_ITEMS" then
+    viewMode = "ITEMS"
+    activeTab = "ВСЕ"
+    scroll = 1
+    dirtyTabs = true; dirtyList = true; dirtyBtns = true
+  elseif id == "TO_MON" then
+    viewMode = "MONITOR"
+    activeTab = "АКТИВ"
+    scroll = 1
+    dirtyTabs = true; dirtyList = true; dirtyBtns = true
+  elseif id == "PAGE_PREV" then
+    scroll = math.max(1, scroll - rows)
+    dirtyList = true
+  elseif id == "PAGE_NEXT" then
+    scroll = scroll + rows
+    dirtyList = true
+  elseif id == "ADD_SLOT" then
     addFromSlot1()
   elseif id == "ADD_ID" then
     addById()
@@ -1271,7 +1341,7 @@ local function triggerAction(id)
       table.remove(items, selectedIdx)
       selectedIdx = nil
       saveData()
-      dirtyList = true; dirtyTabs = true
+      dirtyList = true; dirtyTabs = true; dirtyBtns = true
     end
   end
 end
@@ -1292,7 +1362,7 @@ local function handleTouch(x, y)
               it.nextCheck = 0
               scanOneItem(it)
             end
-            logMsg("Данные МЭ обновлены (ОЗУ: " .. freeRamPct() .. "%)", "ACC")
+            logMsg("Данные МЭ обновлены (Своб: " .. freeRamPct() .. "%)", "ACC")
             dirtyList = true; dirtyHeader = true; dirtyTabs = true
           end
         elseif hr.id == "TOGGLE" then
@@ -1377,7 +1447,7 @@ local function main()
   term.clear()
   loadData()
   connectAE()
-  logMsg("HYPERION ЗАПУЩЕН (" .. aeKind .. ", ОЗУ " .. freeRamPct() .. "%)", "ACC")
+  logMsg("HYPERION ЗАПУЩЕН (" .. aeKind .. ", Своб.ОЗУ " .. freeRamPct() .. "%)", "ACC")
   renderUI()
 
   if ae then
