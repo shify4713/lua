@@ -171,6 +171,7 @@ local function saveData()
       name    = it.name,
       dmg     = it.dmg or 0,
       label   = cleanLabel(it.label),
+      customLabel = not not it.customLabel,
       target  = it.target or 64,
       batch   = it.batch or 16,
       prio    = it.prio or 2,
@@ -346,7 +347,7 @@ local function upgradeItemMeta(it, s)
     it.name = sn
     changed = true
   end
-  if s.label and s.label ~= "" and (it.label == it.name:match(":(.+)$") or it.label == sn) then
+  if not it.customLabel and s.label and s.label ~= "" and (it.label == it.name:match(":(.+)$") or it.label == sn) then
     it.label = cleanLabel(s.label)
     changed = true
   end
@@ -1008,6 +1009,7 @@ local function drawButtons()
       { id = "TO_MON",   txt = " < МОНИТОР ",   fg = C.BG, bg = C.ACCENT },
       { id = "ADD_SLOT", txt = " + ИНТЕРФЕЙС ", fg = C.OK },
       { id = "ADD_ID",   txt = " + ПО ID ",     fg = C.ACCENT },
+      { id = "EDIT_NAME",txt = " ИМЯ ",         fg = C.TEXT },
       { id = "EDIT_TGT", txt = " ЦЕЛЬ ",        fg = C.TEXT },
       { id = "EDIT_BAT", txt = " ПАЧКА ",       fg = C.ACCENT2 },
       { id = "CRAFT_1",  txt = " КРАФТ ",       fg = C.OK },
@@ -1146,21 +1148,26 @@ local function addItemFlow(name, dmg, defLabel)
       return
     end
   end
-  openPrompt("ДОБАВЛЕНИЕ (1/2)", "Сколько держать в МЭ (" .. trunc(defLabel, 24) .. "):", "64", function(tVal)
-    local target = math.max(1, math.floor(tonumber(tVal) or 64))
-    openPrompt("ДОБАВЛЕНИЕ (2/2)", "Размер пачки заказа (Batch):", tostring(math.min(16, target)), function(bVal)
-      local batch = math.max(1, math.floor(tonumber(bVal) or 16))
-      local newIt = {
-        name = name, dmg = dmg or 0, label = defLabel,
-        target = target, batch = batch, prio = 2, paused = false, current = 0,
-        nextCheck = 0, fallbackChecked = false, qtyDiagLogged = false,
-      }
-      items[#items + 1] = newIt
-      selectedIdx = #items
-      saveData()
-      logMsg("Добавлен: " .. trunc(defLabel, 24), "OK")
-      scanOneItem(newIt)
-      dirtyList = true; dirtyTabs = true; dirtyBtns = true
+  openPrompt("ДОБАВЛЕНИЕ (1/3)", "Название предмета (Enter = оставить):", defLabel, function(nVal)
+    local chosenLabel = cleanLabel(nVal):match("^%s*(.-)%s*$")
+    if not chosenLabel or chosenLabel == "" then chosenLabel = defLabel end
+    local isCustom = (chosenLabel ~= defLabel)
+    openPrompt("ДОБАВЛЕНИЕ (2/3)", "Сколько держать в МЭ (" .. trunc(chosenLabel, 22) .. "):", "64", function(tVal)
+      local target = math.max(1, math.floor(tonumber(tVal) or 64))
+      openPrompt("ДОБАВЛЕНИЕ (3/3)", "Размер пачки заказа (Batch):", tostring(math.min(16, target)), function(bVal)
+        local batch = math.max(1, math.floor(tonumber(bVal) or 16))
+        local newIt = {
+          name = name, dmg = dmg or 0, label = chosenLabel, customLabel = isCustom,
+          target = target, batch = batch, prio = 2, paused = false, current = 0,
+          nextCheck = 0, fallbackChecked = false, qtyDiagLogged = false,
+        }
+        items[#items + 1] = newIt
+        selectedIdx = #items
+        saveData()
+        logMsg("Добавлен: " .. trunc(chosenLabel, 24), "OK")
+        scanOneItem(newIt)
+        dirtyList = true; dirtyTabs = true; dirtyBtns = true
+      end)
     end)
   end)
 end
@@ -1293,7 +1300,18 @@ local function triggerAction(id)
     addById()
   elseif selectedIdx and items[selectedIdx] then
     local it = items[selectedIdx]
-    if id == "EDIT_TGT" then
+    if id == "EDIT_NAME" then
+      openPrompt("ИЗМЕНИТЬ НАЗВАНИЕ", "Новое название (" .. trunc(it.name, 26) .. "):", it.label, function(nVal)
+        local lbl = cleanLabel(nVal):match("^%s*(.-)%s*$")
+        if lbl and lbl ~= "" then
+          it.label = lbl
+          it.customLabel = true
+          saveData()
+          logMsg("Имя: " .. trunc(it.label, 24), "ACC")
+          dirtyList = true
+        end
+      end)
+    elseif id == "EDIT_TGT" then
       openPrompt("ИЗМЕНИТЬ ЦЕЛЬ", "Новый лимит (Target) для " .. trunc(it.label, 22) .. ":", tostring(it.target), function(tVal)
         local t = tonumber(tVal)
         if t and t >= 1 then
