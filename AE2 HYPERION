@@ -1,9 +1,3 @@
--[[
-  AE2 HYPERION // Оптимизированный автокрафт-комплекс для OpenComputers
-  Среда: Minecraft 1.7.10 / OpenOS 1.6.1 / Lua 5.2 / AE2
-  Подключение: Компьютер + Адаптер <-> МЭ Интерфейс
-]]
-
 local component = require("component")
 local computer  = require("computer")
 local event     = require("event")
