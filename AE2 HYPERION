@@ -1,16 +1,14 @@
 --[[
-  AE2 HYPERION // Autonomous Auto-Crafting Core for OpenComputers
-  Target: Minecraft 1.7.10 / OpenOS 1.6.1 / Lua 5.2 / AE2
-  Hardware: Computer + Adapter <-> ME Interface
-  Architecture:
-    - Non-blocking 10Hz event loop: UI clicks/keys ALWAYS respond immediately
-    - Incremental O(1) background scanner: checks 1 item per step (zero lag spikes on huge ME)
-    - Smart Craft Scheduler: Priority tiers (HI/NM/LO), % deficit sorting, CPU reservation,
-      min AE energy brownout protection, 30s missing-pattern cooldown, cancel detection
-    - Zero full-network getItemsInNetwork() or getCraftables() calls in background loop
-    - Crisp ASCII + CP437 Box-Drawing T2/T3 GPU GUI (no unsupported '?' Unicode glyphs)
-    - Non-blocking Modals with clickable Save/Close buttons (no Esc needed)
-    - Persistent config & database (/home/hyperion_ac.dat)
+  AE2 HYPERION // Автономный автокрафт-комплекс для OpenComputers
+  Среда: Minecraft 1.7.10 / OpenOS 1.6.1 / Lua 5.2 / AE2
+  Подключение: Компьютер + Адаптер <-> МЭ Интерфейс
+  Возможности:
+    - Ноль полных сканов МЭ (мгновенный отклик на огромных базах)
+    - Двойной API AE2: getItemDetail/requestCrafting (как в Singularity) + фильтрованный OC AE2
+    - Умная пошаговая перерисовка (шапка / список / инспектор / лог обновляются раздельно)
+    - Настройка Цели (Target), Пачки (Batch), Приоритета (ВЫС/НОРМ/НИЗ), резерва ЦП и порога энергии
+    - Добавление предметов через слот МЭ Интерфейса (+ ИНТЕРФЕЙС) или по ID (+ ПО ID)
+    - Удобные неблокирующие окна с кнопками [ СОХРАНИТЬ ] / [ ЗАКРЫТЬ ] (без Esc)
 ]]
 
 local component = require("component")
@@ -23,69 +21,72 @@ local unicode   = require("unicode")
 
 local gpu = component.gpu
 if not gpu then
-  io.stderr:write("ERROR: GPU component not found!\n")
+  io.stderr:write("ОШИБКА: Видеокарта (GPU) не найдена!\n")
   return
 end
 
--------------------- RESOLUTION & THEME --------------------
+-------------------- РАЗРЕШЕНИЕ И ПАЛИТРА --------------------
 local maxW, maxH = gpu.maxResolution()
-local W = math.min(maxW, 160)
-local H = math.min(maxH, 50)
-gpu.setResolution(W, H)
+gpu.setResolution(math.min(160, maxW), math.min(50, maxH))
+local W, H = gpu.getResolution()
 
 local DATA_FILE = "/home/hyperion_ac.dat"
 
 local C = {
-  BG        = 0x07090F,
-  PANEL     = 0x0F131E,
-  HEADER    = 0x111726,
-  BORDER    = 0x24304A,
+  BG        = 0x0B0E14,
+  PANEL     = 0x121722,
+  HEADER    = 0x171D2B,
+  BORDER    = 0x2A3650,
   BORDER_HI = 0x00E5CC,
-  SELECT    = 0x1A253D,
+  SELECT    = 0x1D2942,
   ACCENT    = 0x00E5CC,
   ACCENT2   = 0x4DA6FF,
-  TEXT      = 0xE2E8F8,
-  MUTED     = 0x64708E,
+  TEXT      = 0xE6ECF8,
+  MUTED     = 0x6B7896,
   OK        = 0x2EE58D,
   WARN      = 0xFFB84D,
   ERR       = 0xFF4D6D,
-  BTN       = 0x182033,
+  BTN       = 0x1C2538,
 }
 
--------------------- DEFAULT CONFIG & STATE --------------------
+-------------------- НАСТРОЙКИ И СОСТОЯНИЕ --------------------
 local cfg = {
-  scanInterval  = 10,   -- full cycle target (seconds)
-  craftInterval = 2,    -- seconds between craft dispatch attempts
-  maxConcurrent = 6,    -- max simultaneous auto-craft tasks
-  reserveCpus   = 1,    -- always keep N CPUs free for manual player crafts
-  minPowerPct   = 10,   -- pause auto-crafting if AE2 stored power < N%
-  craftTimeout  = 300,  -- seconds before stuck waiting task resets
+  scanInterval  = 10,   -- цикл проверки остатков (сек)
+  craftInterval = 2,    -- пауза между заказами крафта (сек)
+  maxConcurrent = 6,    -- макс. одновременных автокрафтов
+  reserveCpus   = 1,    -- сколько ЦП оставлять свободными игроку
+  minPowerPct   = 10,   -- мин. заряд МЭ (%) для работы автокрафта
+  craftTimeout  = 300,  -- таймаут зависшей задачи (сек)
 }
 
 local items = {}
 local logs = {}
 local running = false
-local activeTab = "ALL" -- ALL | ACTIVE | LOW | PAUSED | CPUS
-local sortMode = "PRIO" -- PRIO | PCT | NAME
+local activeTab = "ВСЕ"   -- ВСЕ | АКТИВ | МАЛО | ПАУЗА | ЦП
+local sortMode = "ПРИОР"  -- ПРИОР | % | ИМЯ
 local searchQuery = ""
 local selectedIdx = nil
 local scroll = 1
 
 local ae = nil
-local aeKind = "Disconnected"
-local aePower = { stored = 0, max = 1, pct = 100 }
+local aeKind = "Отключено"
+local aePower = { pct = 100 }
 local aeCpus = {}
-local craftablesCache = {}
 
 local scanIdx = 1
 local lastStatTime = 0
 local lastScanStep = 0
 local lastCraftTime = 0
-local uiDirty = true
-local fullRedraw = true
-local modal = nil
 
--------------------- UTILS --------------------
+local dirtyFull   = true
+local dirtyHeader = true
+local dirtyTabs   = true
+local dirtyList   = true
+local dirtyBtns   = true
+local dirtyLogs   = true
+local modal       = nil
+
+-------------------- УТИЛИТЫ --------------------
 local function safe(fn, ...)
   if fn == nil then return nil end
   local ok, a, b = pcall(fn, ...)
@@ -144,18 +145,18 @@ end
 local function logMsg(txt, lvl)
   lvl = lvl or "INFO"
   local col = C.TEXT
-  local tag = "[INFO]"
-  if lvl == "OK" then col = C.OK; tag = "[OK]  "
-  elseif lvl == "WARN" then col = C.WARN; tag = "[WARN]"
-  elseif lvl == "ERR" then col = C.ERR; tag = "[ERR] "
-  elseif lvl == "ACC" then col = C.ACCENT; tag = "[SYS] "
+  local tag = "[ИНФО]"
+  if lvl == "OK" then col = C.OK; tag = "[ОК]  "
+  elseif lvl == "WARN" then col = C.WARN; tag = "[ВНИМ]"
+  elseif lvl == "ERR" then col = C.ERR; tag = "[ОШИБ]"
+  elseif lvl == "ACC" then col = C.ACCENT; tag = "[СИСТ]"
   end
   table.insert(logs, { tag = tag, text = tostring(txt), color = col })
   if #logs > 8 then table.remove(logs, 1) end
-  uiDirty = true
+  dirtyLogs = true
 end
 
--------------------- PERSISTENCE --------------------
+-------------------- СОХРАНЕНИЕ / ЗАГРУЗКА --------------------
 local function saveData()
   local cleanItems = {}
   for _, it in ipairs(items) do
@@ -208,46 +209,26 @@ local function loadData()
   end
 end
 
--------------------- AE2 HARDWARE (ADAPTER + INTERFACE) --------------------
-local function findAE()
-  for addr in component.list("me_interface") do
-    local ok, proxy = pcall(component.proxy, addr)
-    if ok and proxy and proxy.getItemsInNetwork ~= nil then
-      return proxy, "me_interface"
-    end
+-------------------- ПОДКЛЮЧЕНИЕ К МЭ (АДАПТЕР + ИНТЕРФЕЙС) --------------------
+local function connectAE()
+  if component.isAvailable("me_interface") then
+    ae = component.me_interface
+    aeKind = "me_interface"
+    return true
   end
   for addr, ctype in component.list() do
-    if tostring(ctype):find("me_") and ctype ~= "me_controller" then
+    if tostring(ctype):find("me_") then
       local ok, proxy = pcall(component.proxy, addr)
-      if ok and proxy and proxy.getItemsInNetwork ~= nil then
-        return proxy, tostring(ctype)
+      if ok and proxy then
+        ae = proxy
+        aeKind = tostring(ctype)
+        return true
       end
     end
   end
-  for addr in component.list("me_controller") do
-    local ok, proxy = pcall(component.proxy, addr)
-    if ok and proxy and proxy.getItemsInNetwork ~= nil then
-      return proxy, "me_controller"
-    end
-  end
-  return nil, "No AE2"
-end
-
-local function ensureAE()
-  if ae and ae.address and component.type(ae.address) ~= nil then
-    return true
-  end
-  local newAe, kind = findAE()
-  if newAe then
-    ae = newAe
-    aeKind = kind
-    logMsg("AE2 connected (" .. kind .. ")", "ACC")
-    return true
-  else
-    ae = nil
-    aeKind = "Disconnected"
-    return false
-  end
+  ae = nil
+  aeKind = "Нет связи"
+  return false
 end
 
 local function isValidStack(s)
@@ -255,8 +236,9 @@ local function isValidStack(s)
 end
 
 local function readInterfaceSlot()
-  local interfaces = {}
-  if ae then interfaces[#interfaces + 1] = ae end
+  if not ae and not connectAE() then return nil end
+
+  local interfaces = { ae }
   for addr in component.list("me_interface") do
     local ok, proxy = pcall(component.proxy, addr)
     if ok and proxy and proxy ~= ae then
@@ -287,17 +269,13 @@ local function readInterfaceSlot()
 end
 
 local function refreshPowerAndCpus()
-  if not ensureAE() then return end
+  if not ae then return end
+
   local stored = tonumber(safe(ae.getStoredPower))
   local maxP   = tonumber(safe(ae.getMaxStoredPower))
+  local newPct = 100
   if stored and maxP and maxP > 0 then
-    aePower = {
-      stored = math.floor(stored),
-      max    = math.floor(maxP),
-      pct    = math.min(100, math.floor((stored / maxP) * 100 + 0.5))
-    }
-  else
-    aePower = { stored = 0, max = 1, pct = 100 }
+    newPct = math.min(100, math.floor((stored / maxP) * 100 + 0.5))
   end
 
   local rawCpus = safe(ae.getCpus)
@@ -306,7 +284,7 @@ local function refreshPowerAndCpus()
     iterTable(rawCpus, function(c, idx)
       if type(c) == "table" then
         list[#list + 1] = {
-          name = tostring(c.name or ("CPU #" .. tostring(idx))),
+          name = tostring(c.name or ("ЦП #" .. tostring(idx))),
           busy = not not (c.busy or c.isBusy),
           storage = math.floor(tonumber(c.storage) or 0),
           coprocessors = math.floor(tonumber(c.coprocessors) or 0),
@@ -314,33 +292,63 @@ local function refreshPowerAndCpus()
       end
     end)
   end
+
+  if aePower.pct ~= newPct or #aeCpus ~= #list then
+    dirtyHeader = true
+  else
+    for i = 1, #list do
+      if aeCpus[i].busy ~= list[i].busy then
+        dirtyHeader = true
+        break
+      end
+    end
+  end
+
+  aePower.pct = newPct
   aeCpus = list
-  uiDirty = true
+  if activeTab == "ЦП" then dirtyList = true end
 end
 
 local function queryItemQty(name, dmg)
-  local res = safe(ae.getItemsInNetwork, { name = name, damage = dmg })
-  if (type(res) ~= "table" or tblLen(res) == 0) and dmg == 0 then
-    res = safe(ae.getItemsInNetwork, { name = name })
-  end
-  local qty = 0
-  if type(res) == "table" then
-    iterTable(res, function(s)
-      if type(s) == "table" then
-        local sn = s.name or s.id
-        local sd = math.floor(tonumber(s.damage or s.dmg) or 0)
-        if sn == name and (sd == dmg or dmg == 0) then
-          qty = qty + math.floor(tonumber(s.size or s.qty or s.count) or 0)
-        end
+  if not ae then return 0 end
+
+  -- Способ 1: getItemDetail({id, dmg}) (мгновенный, как в Singularity.txt)
+  if ae.getItemDetail ~= nil then
+    local ok, data = pcall(ae.getItemDetail, { id = name, dmg = dmg })
+    if ok and data and data.all ~= nil then
+      local ok2, st = pcall(data.all)
+      if ok2 and type(st) == "table" then
+        return math.floor(tonumber(st.qty or st.size or st.count) or 0)
       end
-    end)
+    end
   end
-  return qty
+
+  -- Способ 2: фильтрованный getItemsInNetwork({name, damage})
+  if ae.getItemsInNetwork ~= nil then
+    local res = safe(ae.getItemsInNetwork, { name = name, damage = dmg })
+    if (type(res) ~= "table" or tblLen(res) == 0) and dmg == 0 then
+      res = safe(ae.getItemsInNetwork, { name = name })
+    end
+    local qty = 0
+    if type(res) == "table" then
+      iterTable(res, function(s)
+        if type(s) == "table" then
+          local sn = s.name or s.id
+          local sd = math.floor(tonumber(s.damage or s.dmg) or 0)
+          if sn == name and (sd == dmg or dmg == 0) then
+            qty = qty + math.floor(tonumber(s.size or s.qty or s.count) or 0)
+          end
+        end
+      end)
+    end
+    return qty
+  end
+
+  return 0
 end
 
--- Incremental 1-item-per-step scanner (never freezes UI!)
 local function scanOneItem(it)
-  if not it or not ensureAE() then return end
+  if not it or not ae then return end
   local now = computer.uptime()
   local qty = queryItemQty(it.name, it.dmg)
   local changed = false
@@ -365,7 +373,7 @@ local function scanOneItem(it)
     end
     if now > (it.wait_timeout or 0) then
       done = true
-      logMsg("Timeout reset: " .. trunc(it.label, 18), "WARN")
+      logMsg("Сброс таймаута: " .. trunc(it.label, 22), "WARN")
     end
     if done then
       it.is_waiting = false
@@ -374,82 +382,97 @@ local function scanOneItem(it)
     end
   end
 
-  if changed then uiDirty = true end
+  if changed then
+    dirtyList = true
+    dirtyTabs = true
+    dirtyHeader = true
+  end
 end
 
--------------------- CRAFT DISPATCH ENGINE --------------------
--- Fast filtered lookup ONLY (never scans full network in background)
-local function findCraftObjFast(name, dmg)
-  local filtered = safe(function() return ae.getCraftables({ name = name, damage = dmg }) end)
-  if type(filtered) == "table" and filtered[1] then
-    local c = filtered[1]
-    if (type(c) == "table" or type(c) == "userdata") and c.request ~= nil then
-      return c
+-------------------- ДВИЖОК ЗАКАЗА КРАФТА --------------------
+local function dispatchCraft(it, amount, freeCpus)
+  if not ae then return false end
+  local now = computer.uptime()
+
+  -- Путь 1: прямой requestCrafting({id, dmg}, amount) (как в Singularity.txt)
+  if ae.requestCrafting ~= nil then
+    local ok, res = pcall(ae.requestCrafting, { id = it.name, dmg = it.dmg }, amount)
+    if ok and res then
+      it.warned = false
+      it.is_waiting = true
+      it.wait_qty = it.current
+      it.last_batch = amount
+      it.wait_timeout = now + cfg.craftTimeout
+      it.craft_task = (type(res) == "table" or type(res) == "userdata") and res or nil
+      logMsg(string.format("Заказ +%d %s", amount, trunc(it.label, 24)), "OK")
+      dirtyList = true; dirtyHeader = true; dirtyTabs = true
+      return true
     end
   end
-  if dmg == 0 then
-    local filtered2 = safe(function() return ae.getCraftables({ name = name }) end)
-    if type(filtered2) == "table" and filtered2[1] then
-      local c = filtered2[1]
-      if (type(c) == "table" or type(c) == "userdata") and c.request ~= nil then
-        return c
+
+  -- Путь 2: фильтрованный getCraftables({name, damage})
+  if ae.getCraftables ~= nil then
+    local craftObj = nil
+    local filtered = safe(ae.getCraftables, { name = it.name, damage = it.dmg })
+    if type(filtered) == "table" and filtered[1] then
+      craftObj = filtered[1]
+    elseif it.dmg == 0 then
+      local filtered2 = safe(ae.getCraftables, { name = it.name })
+      if type(filtered2) == "table" and filtered2[1] then
+        craftObj = filtered2[1]
       end
     end
-  end
-  return nil
-end
 
-local function dispatchCraft(it, amount, freeCpus)
-  local now = computer.uptime()
-  local craftObj = findCraftObjFast(it.name, it.dmg)
-  if not craftObj then
-    if not it.warned then
-      logMsg("No AE2 pattern: " .. trunc(it.label, 22), "ERR")
-      it.warned = true
-    end
-    it.nextCheck = now + 30 -- 30s cooldown before rechecking missing pattern
-    return false
-  end
-  it.warned = false
+    if craftObj and (type(craftObj) == "table" or type(craftObj) == "userdata") and craftObj.request ~= nil then
+      it.warned = false
+      local cpuName = freeCpus and freeCpus[1]
+      local ok, res = false, nil
+      if cpuName then
+        ok, res = pcall(function() return craftObj.request(amount, false, cpuName) end)
+      end
+      if not ok or not res then
+        ok, res = pcall(function() return craftObj.request(amount) end)
+      end
 
-  local cpuName = freeCpus and freeCpus[1]
-  local ok, res = false, nil
-  if cpuName then
-    ok, res = pcall(function() return craftObj.request(amount, false, cpuName) end)
-  end
-  if not ok or not res then
-    ok, res = pcall(function() return craftObj.request(amount) end)
-  end
-
-  if ok and res then
-    if type(res) == "table" or type(res) == "userdata" then
-      local okC, canceled = pcall(function() return res.isCanceled and res.isCanceled() end)
-      if okC and canceled then
-        logMsg("Canceled (mats/CPU): " .. trunc(it.label, 20), "WARN")
-        it.nextCheck = now + 15
+      if ok and res then
+        if type(res) == "table" or type(res) == "userdata" then
+          local okC, canceled = pcall(function() return res.isCanceled and res.isCanceled() end)
+          if okC and canceled then
+            logMsg("Отмена (нет ресов/ЦП): " .. trunc(it.label, 20), "WARN")
+            it.nextCheck = now + 15
+            return false
+          end
+          it.craft_task = res
+        else
+          it.craft_task = nil
+        end
+        if cpuName and freeCpus then table.remove(freeCpus, 1) end
+        it.is_waiting = true
+        it.wait_qty = it.current
+        it.last_batch = amount
+        it.wait_timeout = now + cfg.craftTimeout
+        logMsg(string.format("Заказ +%d %s", amount, trunc(it.label, 24)), "OK")
+        dirtyList = true; dirtyHeader = true; dirtyTabs = true
+        return true
+      else
+        logMsg("Занят ЦП / нет ресов: " .. trunc(it.label, 20), "WARN")
+        it.nextCheck = now + 10
         return false
       end
-      it.craft_task = res
-    else
-      it.craft_task = nil
     end
-    if cpuName and freeCpus then table.remove(freeCpus, 1) end
-    it.is_waiting = true
-    it.wait_qty = it.current
-    it.last_batch = amount
-    it.wait_timeout = now + cfg.craftTimeout
-    logMsg(string.format("Craft +%d %s", amount, trunc(it.label, 22)), "OK")
-    uiDirty = true
-    return true
-  else
-    logMsg("CPU/Mats busy: " .. trunc(it.label, 20), "WARN")
-    it.nextCheck = now + 10
-    return false
   end
+
+  if not it.warned then
+    logMsg("Нет шаблона / ресов: " .. trunc(it.label, 22), "ERR")
+    it.warned = true
+  end
+  it.nextCheck = now + 30
+  dirtyList = true
+  return false
 end
 
 local function processCraft()
-  if not running or not ensureAE() then return end
+  if not running or not ae then return end
   if aePower.pct < cfg.minPowerPct then return end
 
   local activeCount = 0
@@ -465,8 +488,7 @@ local function processCraft()
     end
   end
 
-  local usableCpus = #freeCpus - cfg.reserveCpus
-  if usableCpus <= 0 then return end
+  if #aeCpus > 0 and (#freeCpus - cfg.reserveCpus) <= 0 then return end
 
   local now = computer.uptime()
   local candidates = {}
@@ -485,7 +507,6 @@ local function processCraft()
     return ra < rb
   end)
 
-  -- Dispatch at most 1 craft per tick to keep UI 100% responsive
   local it = candidates[1]
   local need = math.min(it.batch, it.target - it.current)
   if need > 0 then
@@ -493,7 +514,7 @@ local function processCraft()
   end
 end
 
--------------------- VIEW FILTERING & SORTING --------------------
+-------------------- ФИЛЬТРЫ И СОРТИРОВКА --------------------
 local function getCounts()
   local cAll, cAct, cLow, cPau = #items, 0, 0, 0
   for _, it in ipairs(items) do
@@ -501,7 +522,7 @@ local function getCounts()
     if it.current < it.target then cLow = cLow + 1 end
     if it.paused then cPau = cPau + 1 end
   end
-  return { ALL = cAll, ACTIVE = cAct, LOW = cLow, PAUSED = cPau, CPUS = #aeCpus }
+  return { ["ВСЕ"] = cAll, ["АКТИВ"] = cAct, ["МАЛО"] = cLow, ["ПАУЗА"] = cPau, ["ЦП"] = #aeCpus }
 end
 
 local function getFilteredIndices()
@@ -509,11 +530,11 @@ local function getFilteredIndices()
   local q = unicode.lower(searchQuery)
   for idx, it in ipairs(items) do
     local matchTab = true
-    if activeTab == "ACTIVE" then
+    if activeTab == "АКТИВ" then
       matchTab = it.is_waiting or (running and not it.paused and it.current < it.target)
-    elseif activeTab == "LOW" then
+    elseif activeTab == "МАЛО" then
       matchTab = it.current < it.target
-    elseif activeTab == "PAUSED" then
+    elseif activeTab == "ПАУЗА" then
       matchTab = it.paused
     end
     local matchSearch = (q == "") or unicode.lower(it.label):find(q, 1, true) or unicode.lower(it.name):find(q, 1, true)
@@ -524,16 +545,16 @@ local function getFilteredIndices()
 
   table.sort(list, function(ia, ib)
     local a, b = items[ia], items[ib]
-    if sortMode == "PRIO" then
+    if sortMode == "ПРИОР" then
       if (a.prio or 2) ~= (b.prio or 2) then return (a.prio or 2) < (b.prio or 2) end
       local ra = (a.target > 0) and (a.current / a.target) or 1
       local rb = (b.target > 0) and (b.current / b.target) or 1
       if ra ~= rb then return ra < rb end
-    elseif sortMode == "PCT" then
+    elseif sortMode == "%" then
       local ra = (a.target > 0) and (a.current / a.target) or 1
       local rb = (b.target > 0) and (b.current / b.target) or 1
       if ra ~= rb then return ra < rb end
-    elseif sortMode == "NAME" then
+    elseif sortMode == "ИМЯ" then
       return unicode.lower(a.label) < unicode.lower(b.label)
     end
     return ia < ib
@@ -542,7 +563,7 @@ local function getFilteredIndices()
   return list
 end
 
--------------------- DRAWING PRIMITIVES --------------------
+-------------------- ОТРИСОВКА --------------------
 local function drawText(x, y, txt, fg, bg)
   if fg then gpu.setForeground(fg) end
   if bg then gpu.setBackground(bg) end
@@ -560,11 +581,11 @@ local function drawBox(x, y, w, h, title, fg, bg)
   fillRect(x, y, w, h, " ", fg, bg)
   gpu.setForeground(fg or C.BORDER)
   gpu.setBackground(bg or C.PANEL)
-  gpu.set(x, y, "╔" .. string.rep("═", w - 2) .. "╗")
-  gpu.set(x, y + h - 1, "╚" .. string.rep("═", w - 2) .. "╝")
+  gpu.set(x, y, "╭" .. string.rep("─", w - 2) .. "╮")
+  gpu.set(x, y + h - 1, "╰" .. string.rep("─", w - 2) .. "╯")
   for row = y + 1, y + h - 2 do
-    gpu.set(x, row, "║")
-    gpu.set(x + w - 1, row, "║")
+    gpu.set(x, row, "│")
+    gpu.set(x + w - 1, row, "│")
   end
   if title and #title > 0 then
     drawText(x + 2, y, " " .. title .. " ", C.ACCENT, bg or C.PANEL)
@@ -582,7 +603,7 @@ local function drawProgressBar(x, y, width, pct, fg, bg)
   end
 end
 
--------------------- UI LAYOUT CONSTANTS --------------------
+-------------------- ГЕОМЕТРИЯ ИНТЕРФЕЙСА --------------------
 local HEADER_H = 3
 local TAB_Y    = 4
 local LIST_Y   = 6
@@ -596,49 +617,69 @@ local HAS_SIDEBAR = (W >= 112)
 local SIDE_W = HAS_SIDEBAR and 36 or 0
 local MAIN_W = HAS_SIDEBAR and (W - SIDE_W - 1) or W
 
-local TABS = { "ALL", "ACTIVE", "LOW", "PAUSED", "CPUS" }
-local tabRegions = {}
-local btnRegions = {}
+local TABS = { "ВСЕ", "АКТИВ", "МАЛО", "ПАУЗА", "ЦП" }
+local hdrRegions  = {}
+local tabRegions  = {}
+local btnRegions  = {}
 local sideRegions = {}
 
--------------------- RENDERING --------------------
+-------------------- ПАНЕЛИ --------------------
 local function drawHeader()
   fillRect(1, 1, W, HEADER_H, " ", C.TEXT, C.HEADER)
-  drawText(1, 3, string.rep("═", W), C.BORDER, C.HEADER)
+  drawText(1, 3, string.rep("─", W), C.BORDER, C.HEADER)
 
-  local compact = (W < 96)
-  drawText(2, 2, "::", C.ACCENT, C.HEADER)
-  drawText(5, 2, compact and "HYPERION" or "AE2 HYPERION", C.TEXT, C.HEADER)
+  local compact = (W < 104)
+  drawText(2, 2, "▎", C.ACCENT, C.HEADER)
+  drawText(4, 2, compact and "HYPERION" or "AE2 HYPERION", C.TEXT, C.HEADER)
 
   local aeCol = ae and C.OK or C.ERR
-  drawText(compact and 15 or 19, 2, ae and "[AE2 OK]" or "[NO AE2]", aeCol, C.HEADER)
+  drawText(compact and 14 or 18, 2, ae and "[AE2 ОК]" or "[НЕТ AE2]", aeCol, C.HEADER)
 
-  local pwrX = compact and 25 or 29
-  drawText(pwrX, 2, "PWR", C.MUTED, C.HEADER)
+  local pwrX = compact and 24 or 28
+  drawText(pwrX, 2, "ЭНЕРГ", C.MUTED, C.HEADER)
   if not compact then
-    drawProgressBar(pwrX + 4, 2, 6, aePower.pct, aePower.pct < cfg.minPowerPct and C.ERR or C.OK, C.HEADER)
-    drawText(pwrX + 11, 2, string.format("%3d%%", aePower.pct), C.TEXT, C.HEADER)
+    drawProgressBar(pwrX + 6, 2, 6, aePower.pct, aePower.pct < cfg.minPowerPct and C.ERR or C.OK, C.HEADER)
+    drawText(pwrX + 13, 2, string.format("%3d%%", aePower.pct), C.TEXT, C.HEADER)
   else
-    drawText(pwrX + 4, 2, string.format("%d%%", aePower.pct), aePower.pct < cfg.minPowerPct and C.ERR or C.OK, C.HEADER)
+    drawText(pwrX + 6, 2, string.format("%d%%", aePower.pct), aePower.pct < cfg.minPowerPct and C.ERR or C.OK, C.HEADER)
   end
 
   local busyCpus = 0
   for _, c in ipairs(aeCpus) do if c.busy then busyCpus = busyCpus + 1 end end
-  local cpuX = compact and 35 or 46
-  drawText(cpuX, 2, string.format("CPU:%d/%d", busyCpus, #aeCpus), C.ACCENT2, C.HEADER)
+  local cpuX = compact and 35 or 47
+  drawText(cpuX, 2, string.format("ЦП:%d/%d", busyCpus, #aeCpus), C.ACCENT2, C.HEADER)
 
   if not compact then
     local waitCount = 0
     for _, it in ipairs(items) do if it.is_waiting then waitCount = waitCount + 1 end end
-    drawText(58, 2, string.format("JOBS:%d/%d", waitCount, cfg.maxConcurrent), C.TEXT, C.HEADER)
+    drawText(58, 2, string.format("ЗАДАЧ:%d/%d", waitCount, cfg.maxConcurrent), C.TEXT, C.HEADER)
   end
 
-  local runTxt = running and " [> RUNNING] " or " [= STANDBY] "
-  if running and aePower.pct < cfg.minPowerPct then runTxt = " [! LOW PWR] " end
-  local runBg = (running and aePower.pct >= cfg.minPowerPct) and C.OK or C.ERR
-  drawText(W - 36, 2, runTxt, C.BG, runBg)
-  drawText(W - 22, 2, " [SETTINGS] ", C.TEXT, C.BTN)
-  drawText(W - 9, 2, " [X EXIT] ", C.ERR, C.BTN)
+  -- Динамическое выравнивание кнопок справа (не наедут ни на каком экране)
+  hdrRegions = {}
+  local exitTxt = " ВЫХОД "
+  local cfgTxt  = " НАСТРОЙКИ "
+  local runTxt  = running and " > РАБОТАЕТ " or " = ОЖИДАНИЕ "
+  if running and aePower.pct < cfg.minPowerPct then runTxt = " ! МАЛО ЭН. " end
+  local runBg   = (running and aePower.pct >= cfg.minPowerPct) and C.OK or C.ERR
+  local refTxt  = " ОБНОВИТЬ "
+
+  local xExit = W - unicode.len(exitTxt)
+  local xCfg  = xExit - unicode.len(cfgTxt) - 1
+  local xRun  = xCfg - unicode.len(runTxt) - 1
+  local xRef  = xRun - unicode.len(refTxt) - 1
+
+  drawText(xRef, 2, refTxt, C.ACCENT, C.BTN)
+  hdrRegions[#hdrRegions + 1] = { id = "REFRESH", x1 = xRef, x2 = xRef + unicode.len(refTxt) - 1 }
+
+  drawText(xRun, 2, runTxt, C.BG, runBg)
+  hdrRegions[#hdrRegions + 1] = { id = "TOGGLE", x1 = xRun, x2 = xRun + unicode.len(runTxt) - 1 }
+
+  drawText(xCfg, 2, cfgTxt, C.TEXT, C.BTN)
+  hdrRegions[#hdrRegions + 1] = { id = "SETTINGS", x1 = xCfg, x2 = xCfg + unicode.len(cfgTxt) - 1 }
+
+  drawText(xExit, 2, exitTxt, C.ERR, C.BTN)
+  hdrRegions[#hdrRegions + 1] = { id = "EXIT", x1 = xExit, x2 = xExit + unicode.len(exitTxt) - 1 }
 end
 
 local function drawTabBar()
@@ -652,17 +693,17 @@ local function drawTabBar()
     local fg = active and C.BG or C.TEXT
     local bg = active and C.ACCENT or C.BTN
     drawText(x, TAB_Y, label, fg, bg)
-    tabRegions[#tabRegions + 1] = { tab = t, x1 = x, x2 = x + #label - 1, y = TAB_Y }
-    x = x + #label + 1
+    tabRegions[#tabRegions + 1] = { tab = t, x1 = x, x2 = x + unicode.len(label) - 1, y = TAB_Y }
+    x = x + unicode.len(label) + 1
   end
 
-  local sortTxt = " SORT:" .. sortMode .. " "
+  local sortTxt = " СОРТ:" .. sortMode .. " "
   drawText(x + 1, TAB_Y, sortTxt, C.ACCENT2, C.BTN)
-  tabRegions[#tabRegions + 1] = { action = "SORT", x1 = x + 1, x2 = x + #sortTxt, y = TAB_Y }
-  x = x + #sortTxt + 2
+  tabRegions[#tabRegions + 1] = { action = "SORT", x1 = x + 1, x2 = x + unicode.len(sortTxt), y = TAB_Y }
+  x = x + unicode.len(sortTxt) + 2
 
   local sW = math.max(10, W - x - 1)
-  local sTxt = searchQuery == "" and "Search (/)..." or ("/" .. searchQuery)
+  local sTxt = searchQuery == "" and "Поиск (/)..." or ("/" .. searchQuery)
   drawText(x, TAB_Y, padR(sTxt, sW), searchQuery == "" and C.MUTED or C.ACCENT, C.PANEL)
   tabRegions[#tabRegions + 1] = { action = "SEARCH", x1 = x, x2 = x + sW - 1, y = TAB_Y }
 
@@ -677,63 +718,69 @@ local function drawSidebar()
     drawText(MAIN_W + 1, y, "│", C.BORDER, C.BG)
   end
   fillRect(sx, LIST_Y, SIDE_W - 1, LIST_H, " ", C.TEXT, C.PANEL)
-  drawText(sx + 1, LIST_Y, "INSPECTOR", C.ACCENT, C.PANEL)
+  drawText(sx + 1, LIST_Y, "▎ ИНСПЕКТОР", C.ACCENT, C.PANEL)
   drawText(sx + 1, LIST_Y + 1, string.rep("─", SIDE_W - 3), C.BORDER, C.PANEL)
 
   local it = selectedIdx and items[selectedIdx]
   if not it then
-    drawText(sx + 1, LIST_Y + 3, "Click an item in the list", C.MUTED, C.PANEL)
-    drawText(sx + 1, LIST_Y + 4, "to inspect details &", C.MUTED, C.PANEL)
-    drawText(sx + 1, LIST_Y + 5, "quick actions.", C.MUTED, C.PANEL)
+    drawText(sx + 1, LIST_Y + 3, "Нажмите на предмет в списке,", C.MUTED, C.PANEL)
+    drawText(sx + 1, LIST_Y + 4, "чтобы увидеть подробности", C.MUTED, C.PANEL)
+    drawText(sx + 1, LIST_Y + 5, "и быстрые настройки.", C.MUTED, C.PANEL)
   else
     local y = LIST_Y + 2
     drawText(sx + 1, y, trunc(it.label, SIDE_W - 3), C.TEXT, C.PANEL); y = y + 1
     drawText(sx + 1, y, trunc(it.name .. ":" .. (it.dmg or 0), SIDE_W - 3), C.MUTED, C.PANEL); y = y + 2
 
     local pct = (it.target > 0) and math.min(100, math.floor((it.current / it.target) * 100)) or 100
-    drawText(sx + 1, y, string.format("Stock  : %s / %s (%d%%)", fmtNum(it.current), fmtNum(it.target), pct), C.ACCENT, C.PANEL); y = y + 1
+    drawText(sx + 1, y, string.format("Запас  : %s / %s (%d%%)", fmtNum(it.current), fmtNum(it.target), pct), C.ACCENT, C.PANEL); y = y + 1
     drawProgressBar(sx + 1, y, SIDE_W - 4, pct, pct >= 100 and C.OK or C.ACCENT2, C.PANEL); y = y + 2
 
     local deficit = math.max(0, it.target - it.current)
-    local prioNames = { "HIGH", "NORM", "LOW" }
-    drawText(sx + 1, y, string.format("Need   : %s   Batch: %d", fmtNum(deficit), it.batch), C.TEXT, C.PANEL); y = y + 1
-    drawText(sx + 1, y, string.format("Prio   : %s", prioNames[it.prio or 2]), C.ACCENT2, C.PANEL); y = y + 2
+    local prioNames = { "ВЫСОКИЙ", "НОРМА", "НИЗКИЙ" }
+    drawText(sx + 1, y, string.format("Нужно  : %s", fmtNum(deficit)), C.TEXT, C.PANEL); y = y + 1
+    drawText(sx + 1, y, string.format("Пачка  : %d шт.", it.batch), C.ACCENT2, C.PANEL); y = y + 1
+    drawText(sx + 1, y, string.format("Приор. : %s", prioNames[it.prio or 2]), C.TEXT, C.PANEL); y = y + 2
 
-    if y + 2 < LIST_Y + LIST_H then
-      drawText(sx + 1, y, " [ +50% TGT ] ", C.OK, C.BTN)
-      sideRegions[#sideRegions + 1] = { id = "TGT_UP", x1 = sx + 1, x2 = sx + 13, y = y }
-      drawText(sx + 16, y, " [ -25% TGT ] ", C.WARN, C.BTN)
-      sideRegions[#sideRegions + 1] = { id = "TGT_DN", x1 = sx + 16, x2 = sx + 29, y = y }
+    if y + 4 < LIST_Y + LIST_H then
+      drawText(sx + 1, y, " [ +50% ЦЕЛЬ ] ", C.OK, C.BTN)
+      sideRegions[#sideRegions + 1] = { id = "TGT_UP", x1 = sx + 1, x2 = sx + 15, y = y }
+      drawText(sx + 17, y, " [ -25% ЦЕЛЬ ] ", C.WARN, C.BTN)
+      sideRegions[#sideRegions + 1] = { id = "TGT_DN", x1 = sx + 17, x2 = sx + 31, y = y }
+      y = y + 2
+      drawText(sx + 1, y, " [ ПАЧКА x2 ]  ", C.ACCENT, C.BTN)
+      sideRegions[#sideRegions + 1] = { id = "BAT_UP", x1 = sx + 1, x2 = sx + 15, y = y }
+      drawText(sx + 17, y, " [ ПАЧКА /2 ]  ", C.ACCENT2, C.BTN)
+      sideRegions[#sideRegions + 1] = { id = "BAT_DN", x1 = sx + 17, x2 = sx + 31, y = y }
     end
   end
 
   local sy = LIST_Y + LIST_H - 3
-  if sy > LIST_Y + 7 then
+  if sy > LIST_Y + 9 then
     drawText(sx + 1, sy, string.rep("─", SIDE_W - 3), C.BORDER, C.PANEL)
-    drawText(sx + 1, sy + 1, string.format("Adapter: %s", trunc(aeKind, SIDE_W - 12)), C.MUTED, C.PANEL)
-    drawText(sx + 1, sy + 2, string.format("ResvCPU:%d  MaxJobs:%d", cfg.reserveCpus, cfg.maxConcurrent), C.MUTED, C.PANEL)
+    drawText(sx + 1, sy + 1, string.format("Мост: %s", trunc(aeKind, SIDE_W - 9)), C.MUTED, C.PANEL)
+    drawText(sx + 1, sy + 2, string.format("Резерв ЦП:%d  Макс:%d", cfg.reserveCpus, cfg.maxConcurrent), C.MUTED, C.PANEL)
   end
 end
 
 local function drawCpuView()
   fillRect(1, LIST_Y, MAIN_W, LIST_H, " ", C.TEXT, C.BG)
-  drawText(3, LIST_Y, padR("CPU NAME", 26) .. padR("STORAGE", 14) .. padR("COPROC", 10) .. "STATUS", C.MUTED, C.BG)
+  drawText(3, LIST_Y, padR("ИМЯ ЦП", 26) .. padR("ПАМЯТЬ", 14) .. padR("СОПРОЦ.", 10) .. "СТАТУС", C.MUTED, C.BG)
   for i = 1, math.min(#aeCpus, LIST_H - 2) do
     local c = aeCpus[i]
     local y = LIST_Y + 1 + i
-    local st = c.busy and "[BUSY]" or "[IDLE]"
+    local st = c.busy and "[ЗАНЯТ]" or "[СВОБОД]"
     local col = c.busy and C.WARN or C.OK
     drawText(3, y, padR(c.name, 26) .. padR(fmtNum(c.storage) .. " B", 14) .. padR(tostring(c.coprocessors), 10), C.TEXT, C.BG)
     drawText(53, y, st, col, C.BG)
   end
   if #aeCpus == 0 then
-    drawText(3, LIST_Y + 2, "No AE2 Crafting CPUs detected.", C.MUTED, C.BG)
+    drawText(3, LIST_Y + 2, "Процессоры крафта (CPU) в МЭ не найдены.", C.MUTED, C.BG)
   end
   drawSidebar()
 end
 
 local function drawItemList()
-  if activeTab == "CPUS" then
+  if activeTab == "ЦП" then
     drawCpuView()
     return
   end
@@ -747,11 +794,11 @@ local function drawItemList()
 
   fillRect(1, LIST_Y, MAIN_W, LIST_H, " ", C.TEXT, C.BG)
 
-  local nameW = math.max(14, MAIN_W - 56)
-  local hdr = "  " .. padR("PRIO", 5) .. padR("ITEM NAME", nameW) .. padR("STOCK / TARGET", 16) .. padR("PROGRESS", 12) .. padR("BATCH", 8) .. "STATUS"
+  local nameW = math.max(14, MAIN_W - 58)
+  local hdr = "  " .. padR("ПРИОР", 6) .. padR("ПРЕДМЕТ", nameW) .. padR("ЗАПАС / ЦЕЛЬ", 16) .. padR("ПРОГРЕСС", 12) .. padR("ПАЧКА", 8) .. "СТАТУС"
   drawText(1, LIST_Y, padR(hdr, MAIN_W), C.MUTED, C.BG)
 
-  local prioLabels = { "HI  ", "NM  ", "LO  " }
+  local prioLabels = { "ВЫС  ", "НОРМ ", "НИЗ  " }
   local prioCols   = { C.ERR, C.ACCENT2, C.MUTED }
 
   for r = 1, rows do
@@ -766,8 +813,8 @@ local function drawItemList()
 
       local x = 2
       local p = it.prio or 2
-      drawText(x, y, prioLabels[p] or "NM  ", prioCols[p] or C.TEXT, bg)
-      x = x + 5
+      drawText(x, y, prioLabels[p] or "НОРМ ", prioCols[p] or C.TEXT, bg)
+      x = x + 6
 
       drawText(x, y, padR(it.label, nameW - 1), isSel and C.ACCENT or C.TEXT, bg)
       x = x + nameW
@@ -784,19 +831,19 @@ local function drawItemList()
       drawText(x, y, padR(fmtNum(it.batch), 8), C.MUTED, bg)
       x = x + 8
 
-      local st, stCol = "[READY]", C.OK
-      if it.paused then st, stCol = "[PAUSE]", C.ERR
-      elseif it.warned then st, stCol = "[NOPAT]", C.ERR
-      elseif it.is_waiting then st, stCol = "[CRAFT]", C.WARN
+      local st, stCol = "[ГОТОВ] ", C.OK
+      if it.paused then st, stCol = "[ПАУЗА] ", C.ERR
+      elseif it.warned then st, stCol = "[НЕТ ШАБ]", C.ERR
+      elseif it.is_waiting then st, stCol = "[КРАФТ] ", C.WARN
       elseif it.current < it.target then
-        st, stCol = running and "[QUEUE]" or "[NEED ]", running and C.ACCENT2 or C.MUTED
+        st, stCol = running and "[ОЧЕРЕДЬ]" or "[НУЖНО] ", running and C.ACCENT2 or C.MUTED
       end
       drawText(x, y, st, stCol, bg)
     end
   end
 
   if total == 0 then
-    drawText(3, LIST_Y + 2, "Matrix empty. Click [+ ADD AE] or [+ INTERFACE] below.", C.MUTED, C.BG)
+    drawText(3, LIST_Y + 2, "Список пуст. Положите предмет в МЭ Интерфейс и нажмите [+ ИНТЕРФЕЙС], или [+ ПО ID].", C.MUTED, C.BG)
   end
   drawSidebar()
 end
@@ -806,13 +853,14 @@ local function drawButtons()
   drawText(1, BTN_Y - 1, string.rep("─", W), C.BORDER, C.BG)
 
   local btns = {
-    { id = "ADD_AE",   txt = " + ADD AE ",     fg = C.OK },
-    { id = "ADD_SLOT", txt = " + INTERFACE ",  fg = C.ACCENT },
-    { id = "EDIT",     txt = " EDIT ",         fg = C.TEXT },
-    { id = "CRAFT_1",  txt = " CRAFT NOW ",    fg = C.ACCENT2 },
-    { id = "PAUSE",    txt = " PAUSE/RES ",    fg = C.WARN },
-    { id = "PRIO",     txt = " PRIO ",         fg = C.ACCENT2 },
-    { id = "DEL",      txt = " DELETE ",       fg = C.ERR },
+    { id = "ADD_SLOT", txt = " + ИНТЕРФЕЙС ", fg = C.OK },
+    { id = "ADD_ID",   txt = " + ПО ID ",     fg = C.ACCENT },
+    { id = "EDIT_TGT", txt = " ЦЕЛЬ ",        fg = C.TEXT },
+    { id = "EDIT_BAT", txt = " ПАЧКА ",       fg = C.ACCENT2 },
+    { id = "CRAFT_1",  txt = " КРАФТ ",       fg = C.OK },
+    { id = "PAUSE",    txt = " ПАУЗА ",       fg = C.WARN },
+    { id = "PRIO",     txt = " ПРИОР. ",      fg = C.ACCENT2 },
+    { id = "DEL",      txt = " УДАЛИТЬ ",     fg = C.ERR },
   }
 
   btnRegions = {}
@@ -830,7 +878,7 @@ end
 local function drawLogs()
   fillRect(1, LOG_Y - 1, W, LOG_H + 2, " ", C.TEXT, C.BG)
   drawText(1, LOG_Y - 1, string.rep("═", W), C.BORDER, C.BG)
-  drawText(2, LOG_Y, "NETWORK LOG (" .. aeKind .. ")", C.MUTED, C.BG)
+  drawText(2, LOG_Y, "ЖУРНАЛ СЕТИ (" .. aeKind .. ")", C.MUTED, C.BG)
   for i = 1, math.min(#logs, LOG_H) do
     local l = logs[#logs - math.min(#logs, LOG_H) + i]
     if l then
@@ -839,11 +887,11 @@ local function drawLogs()
   end
 end
 
--------------------- NON-BLOCKING MODALS --------------------
+-------------------- НЕБЛОКИРУЮЩИЕ ОКНА --------------------
 local function drawModal()
   if not modal then return end
   if modal.kind == "PROMPT" then
-    local mw = math.min(60, W - 6)
+    local mw = math.min(64, W - 6)
     local mh = 8
     local mx = math.floor((W - mw) / 2)
     local my = math.floor((H - mh) / 2)
@@ -851,47 +899,23 @@ local function drawModal()
     drawText(mx + 2, my + 2, trunc(modal.label, mw - 4), C.TEXT, C.PANEL)
     fillRect(mx + 2, my + 3, mw - 4, 1, " ", C.ACCENT, C.BG)
     drawText(mx + 3, my + 3, trunc(modal.buf .. "_", mw - 6), C.ACCENT, C.BG)
-    drawText(mx + 2, my + 5, " [ OK ] ", C.BG, C.OK)
-    drawText(mx + 12, my + 5, " [ CANCEL ] ", C.ERR, C.BTN)
-    drawText(mx + 26, my + 5, "[Enter] Confirm", C.MUTED, C.PANEL)
+    drawText(mx + 2, my + 5, " [ ОК ] ", C.BG, C.OK)
+    drawText(mx + 12, my + 5, " [ ОТМЕНА ] ", C.ERR, C.BTN)
+    drawText(mx + 26, my + 5, "[Enter] Подтвердить", C.MUTED, C.PANEL)
     modal.box = { mx = mx, my = my, mw = mw, mh = mh }
-  elseif modal.kind == "BROWSER" then
-    local mw = math.min(84, W - 6)
-    local mh = math.min(26, H - 6)
-    local mx = math.floor((W - mw) / 2)
-    local my = math.floor((H - mh) / 2)
-    drawBox(mx, my, mw, mh, "AE2 CRAFTABLES BROWSER (" .. #modal.filtered .. ")", C.BORDER_HI, C.PANEL)
-    fillRect(mx + 2, my + 2, mw - 4, 1, " ", C.ACCENT, C.BG)
-    drawText(mx + 3, my + 2, "Filter: " .. trunc(modal.query .. "_", mw - 14), C.ACCENT, C.BG)
-
-    local rows = mh - 6
-    for r = 1, rows do
-      local idx = modal.scroll + r - 1
-      local it = modal.filtered[idx]
-      local y = my + 3 + r
-      local bg = (idx == modal.sel) and C.SELECT or C.PANEL
-      fillRect(mx + 2, y, mw - 4, 1, " ", C.TEXT, bg)
-      if it then
-        drawText(mx + 3, y, padR(it.label, mw - 24), (idx == modal.sel) and C.ACCENT or C.TEXT, bg)
-        drawText(mx + mw - 19, y, padR(it.mod, 16), C.MUTED, bg)
-      end
-    end
-    drawText(mx + 2, my + mh - 2, "[Up/Dn] [Type] [Enter/Click] Add", C.MUTED, C.PANEL)
-    drawText(mx + mw - 12, my + mh - 2, " [ CLOSE ] ", C.ERR, C.BTN)
-    modal.box = { mx = mx, my = my, mw = mw, mh = mh, rows = rows }
   elseif modal.kind == "SETTINGS" then
-    local mw = math.min(58, W - 6)
+    local mw = math.min(62, W - 6)
     local mh = 14
     local mx = math.floor((W - mw) / 2)
     local my = math.floor((H - mh) / 2)
-    drawBox(mx, my, mw, mh, "HYPERION SETTINGS", C.BORDER_HI, C.PANEL)
+    drawBox(mx, my, mw, mh, "НАСТРОЙКИ HYPERION", C.BORDER_HI, C.PANEL)
     local fields = {
-      { key = "scanInterval",  label = "Scan Cycle (sec)",        step = 1,  min = 2 },
-      { key = "craftInterval", label = "Craft Tick (sec)",        step = 1,  min = 1 },
-      { key = "maxConcurrent", label = "Max Concurrent Crafts",   step = 1,  min = 1 },
-      { key = "reserveCpus",   label = "Reserve Free CPUs",       step = 1,  min = 0 },
-      { key = "minPowerPct",   label = "Min AE2 Power (%)",       step = 5,  min = 0 },
-      { key = "craftTimeout",  label = "Task Timeout (sec)",      step = 30, min = 30 },
+      { key = "scanInterval",  label = "Цикл проверки (сек)",      step = 1,  min = 2 },
+      { key = "craftInterval", label = "Интервал заказа (сек)",    step = 1,  min = 1 },
+      { key = "maxConcurrent", label = "Макс. крафтов сразу",      step = 1,  min = 1 },
+      { key = "reserveCpus",   label = "Резерв ЦП для игрока",     step = 1,  min = 0 },
+      { key = "minPowerPct",   label = "Мин. заряд МЭ (%)",        step = 5,  min = 0 },
+      { key = "craftTimeout",  label = "Таймаут задачи (сек)",     step = 30, min = 30 },
     }
     modal.fields = fields
     for i, f in ipairs(fields) do
@@ -899,30 +923,30 @@ local function drawModal()
       local sel = (modal.sel == i)
       local bg = sel and C.SELECT or C.PANEL
       fillRect(mx + 2, y, mw - 4, 1, " ", C.TEXT, bg)
-      drawText(mx + 3, y, padR(f.label, 30), sel and C.ACCENT or C.TEXT, bg)
-      drawText(mx + 36, y, "[-] " .. string.format("%4d", cfg[f.key]) .. " [+]", C.ACCENT2, bg)
+      drawText(mx + 3, y, padR(f.label, 32), sel and C.ACCENT or C.TEXT, bg)
+      drawText(mx + 38, y, "[-] " .. string.format("%4d", cfg[f.key]) .. " [+]", C.ACCENT2, bg)
     end
-    drawText(mx + 2, my + mh - 2, "[Up/Dn] [Left/Right or -/+]", C.MUTED, C.PANEL)
-    drawText(mx + mw - 18, my + mh - 2, " [ SAVE & CLOSE ] ", C.BG, C.OK)
+    drawText(mx + 2, my + mh - 2, "[Стрелки] или клик [-/+]", C.MUTED, C.PANEL)
+    drawText(mx + mw - 23, my + mh - 2, " [ СОХРАНИТЬ И ЗАКР. ] ", C.BG, C.OK)
     modal.box = { mx = mx, my = my, mw = mw, mh = mh }
   end
 end
 
 local function renderUI()
-  if fullRedraw then
+  if dirtyFull then
     fillRect(1, 1, W, H, " ", C.TEXT, C.BG)
-    fullRedraw = false
+    dirtyFull = false
+    dirtyHeader = true; dirtyTabs = true; dirtyList = true; dirtyBtns = true; dirtyLogs = true
   end
-  drawHeader()
-  drawTabBar()
-  drawItemList()
-  drawButtons()
-  drawLogs()
-  drawModal()
-  uiDirty = false
+  if dirtyHeader then drawHeader(); dirtyHeader = false end
+  if dirtyTabs   then drawTabBar(); dirtyTabs = false end
+  if dirtyList   then drawItemList(); dirtyList = false end
+  if dirtyBtns   then drawButtons(); dirtyBtns = false end
+  if dirtyLogs   then drawLogs(); dirtyLogs = false end
+  if modal       then drawModal() end
 end
 
--------------------- MODAL HELPERS --------------------
+-------------------- МОДАЛЬНЫЕ ДИАЛОГИ --------------------
 local function openPrompt(title, label, initial, onConfirm)
   modal = {
     kind = "PROMPT",
@@ -931,117 +955,21 @@ local function openPrompt(title, label, initial, onConfirm)
     buf = tostring(initial or ""),
     onConfirm = onConfirm,
   }
-  uiDirty = true
-end
-
-local function filterBrowser()
-  local q = unicode.lower(modal.query or "")
-  local out = {}
-  for _, it in ipairs(craftablesCache) do
-    if q == "" or unicode.lower(it.label):find(q, 1, true) or unicode.lower(it.name):find(q, 1, true) then
-      out[#out + 1] = it
-    end
-  end
-  modal.filtered = out
-  modal.sel = math.min(math.max(1, modal.sel or 1), math.max(1, #out))
-  modal.scroll = 1
-end
-
--- Interactive scan with live progress & cancel support
-local function scanCraftablesInteractive()
-  if not ensureAE() then return end
-  local mw = math.min(54, W - 6)
-  local mh = 6
-  local mx = math.floor((W - mw) / 2)
-  local my = math.floor((H - mh) / 2)
-  drawBox(mx, my, mw, mh, "SCANNING AE2 PATTERNS", C.BORDER_HI, C.PANEL)
-  drawText(mx + 2, my + 2, "Fetching pattern list from ME...", C.TEXT, C.PANEL)
-  drawText(mx + 2, my + 4, "Click anywhere or press Space to stop", C.MUTED, C.PANEL)
-
-  local raw = safe(ae.getCraftables)
-  if type(raw) ~= "table" then return end
-
-  local total = tblLen(raw)
-  local newList = {}
-  local seen = {}
-  local count = 0
-
-  local function processOne(c)
-    count = count + 1
-    if (type(c) == "table" or type(c) == "userdata") and c.getItemStack ~= nil then
-      local s = safe(c.getItemStack)
-      if type(s) == "table" then
-        local name = s.name or s.id
-        if name then
-          local dmg = math.floor(tonumber(s.damage or s.dmg) or 0)
-          local key = name .. "@" .. dmg
-          if not seen[key] then
-            seen[key] = true
-            local label = s.label or s.displayName or name
-            newList[#newList + 1] = {
-              name = name, dmg = dmg,
-              label = tostring(label),
-              mod = tostring(name):match("^([^:]+)") or "?",
-            }
-          end
-        end
-      end
-    end
-    if count % 25 == 0 then
-      drawText(mx + 2, my + 2, padR(string.format("Loaded %d / %s patterns...", count, total > 0 and tostring(total) or "?"), mw - 4), C.ACCENT, C.PANEL)
-      local ev = event.pull(0)
-      if ev == "touch" or ev == "key_down" then return true end
-    end
-    return false
-  end
-
-  if total > 0 then
-    for i = 1, total do
-      if raw[i] ~= nil and processOne(raw[i]) then break end
-    end
-  else
-    for k, c in pairs(raw) do
-      if k ~= "n" and processOne(c) then break end
-    end
-  end
-
-  table.sort(newList, function(a, b)
-    return unicode.lower(a.label) < unicode.lower(b.label)
-  end)
-  craftablesCache = newList
-  fullRedraw = true
-end
-
-local function openBrowser()
-  if not ensureAE() then
-    logMsg("AE2 not connected!", "ERR")
-    return
-  end
-  if #craftablesCache == 0 then
-    scanCraftablesInteractive()
-  end
-  modal = {
-    kind = "BROWSER",
-    query = "",
-    filtered = {},
-    sel = 1,
-    scroll = 1,
-  }
-  filterBrowser()
-  uiDirty = true
+  drawModal()
 end
 
 local function addItemFlow(name, dmg, defLabel)
   for idx, it in ipairs(items) do
     if it.name == name and (it.dmg or 0) == (dmg or 0) then
       selectedIdx = idx
-      logMsg("Already tracked: " .. trunc(it.label, 22), "WARN")
+      dirtyList = true
+      logMsg("Уже в списке: " .. trunc(it.label, 22), "WARN")
       return
     end
   end
-  openPrompt("ADD ITEM (1/2)", "Target stock for " .. trunc(defLabel, 28) .. ":", "64", function(tVal)
+  openPrompt("ДОБАВЛЕНИЕ (1/2)", "Сколько держать в МЭ (" .. trunc(defLabel, 24) .. "):", "64", function(tVal)
     local target = math.max(1, math.floor(tonumber(tVal) or 64))
-    openPrompt("ADD ITEM (2/2)", "Batch size per craft:", tostring(math.min(16, target)), function(bVal)
+    openPrompt("ДОБАВЛЕНИЕ (2/2)", "Размер пачки заказа (Batch):", tostring(math.min(16, target)), function(bVal)
       local batch = math.max(1, math.floor(tonumber(bVal) or 16))
       local newIt = {
         name = name, dmg = dmg or 0, label = defLabel,
@@ -1051,87 +979,74 @@ local function addItemFlow(name, dmg, defLabel)
       items[#items + 1] = newIt
       selectedIdx = #items
       saveData()
-      logMsg("Added: " .. trunc(defLabel, 24), "OK")
+      logMsg("Добавлен: " .. trunc(defLabel, 24), "OK")
       scanOneItem(newIt)
+      dirtyList = true; dirtyTabs = true
     end)
   end)
 end
 
 local function addFromSlot1()
-  if not ensureAE() then return logMsg("AE2 not connected!", "ERR") end
+  if not ae and not connectAE() then return logMsg("МЭ не подключена!", "ERR") end
   local stack = readInterfaceSlot()
   if not isValidStack(stack) then
-    return logMsg("Interface empty (put item in slot 1)", "ERR")
+    return logMsg("Интерфейс пуст (положите предмет в слот 1)", "ERR")
   end
   local name = stack.name or stack.id
   local dmg = math.floor(tonumber(stack.damage or stack.dmg) or 0)
-  local label = tostring(stack.label or stack.displayName or name)
+  local label = tostring(stack.label or stack.display_name or stack.displayName or name)
   addItemFlow(name, dmg, label)
 end
 
--------------------- INPUT HANDLERS --------------------
+local function addById()
+  openPrompt("ДОБАВИТЬ ПО ID", "ID предмета (напр. minecraft:iron_ingot или mod:item:2):", "", function(rawId)
+    if not rawId or rawId == "" then return end
+    local name = rawId
+    local dmg = 0
+    local a, b, c = rawId:match("^([^:]+):([^:]+):(%d+)$")
+    if a and b and c then
+      name = a .. ":" .. b
+      dmg = tonumber(c) or 0
+    end
+    local label = name:match(":(.+)$") or name
+    addItemFlow(name, dmg, label)
+  end)
+end
+
+-------------------- ОБРАБОТКА ВВОДА --------------------
 local function handleModalKey(char, code)
   if modal.kind == "PROMPT" then
     if code == 28 then
       local cb = modal.onConfirm
       local val = modal.buf
       modal = nil
-      fullRedraw = true
-      uiDirty = true
+      dirtyFull = true
       if cb then cb(val) end
     elseif code == 14 then
       if unicode.len(modal.buf) > 0 then
         modal.buf = unicode.sub(modal.buf, 1, unicode.len(modal.buf) - 1)
-        uiDirty = true
+        drawModal()
       end
     elseif char >= 32 and char ~= 127 then
       modal.buf = modal.buf .. unicode.char(char)
-      uiDirty = true
-    end
-  elseif modal.kind == "BROWSER" then
-    if code == 200 then
-      modal.sel = math.max(1, modal.sel - 1)
-      if modal.sel < modal.scroll then modal.scroll = modal.sel end
-      uiDirty = true
-    elseif code == 208 then
-      modal.sel = math.min(#modal.filtered, modal.sel + 1)
-      local rows = modal.box and modal.box.rows or 15
-      if modal.sel >= modal.scroll + rows then modal.scroll = modal.sel - rows + 1 end
-      uiDirty = true
-    elseif code == 28 then
-      local picked = modal.filtered[modal.sel]
-      modal = nil
-      fullRedraw = true
-      uiDirty = true
-      if picked then addItemFlow(picked.name, picked.dmg, picked.label) end
-    elseif code == 14 then
-      if unicode.len(modal.query) > 0 then
-        modal.query = unicode.sub(modal.query, 1, unicode.len(modal.query) - 1)
-        filterBrowser()
-        uiDirty = true
-      end
-    elseif char >= 32 and char ~= 127 then
-      modal.query = modal.query .. unicode.char(char)
-      filterBrowser()
-      uiDirty = true
+      drawModal()
     end
   elseif modal.kind == "SETTINGS" then
     if code == 200 then
       modal.sel = math.max(1, (modal.sel or 1) - 1)
-      uiDirty = true
+      drawModal()
     elseif code == 208 then
       modal.sel = math.min(#modal.fields, (modal.sel or 1) + 1)
-      uiDirty = true
+      drawModal()
     elseif code == 203 or code == 205 then
       local f = modal.fields[modal.sel or 1]
       local dir = (code == 205) and 1 or -1
       cfg[f.key] = math.max(f.min, cfg[f.key] + dir * f.step)
-      uiDirty = true
+      drawModal()
     elseif code == 28 then
       saveData()
       modal = nil
-      fullRedraw = true
-      uiDirty = true
+      dirtyFull = true
     end
   end
 end
@@ -1142,76 +1057,70 @@ local function handleModalTouch(x, y)
 
   if modal.kind == "PROMPT" then
     if x < b.mx or x >= b.mx + b.mw or y < b.my or y >= b.my + b.mh then
-      modal = nil; fullRedraw = true; uiDirty = true; return
+      modal = nil; dirtyFull = true; return
     end
     if y == b.my + 5 then
       if x >= b.mx + 2 and x <= b.mx + 9 then
         local cb = modal.onConfirm
         local val = modal.buf
-        modal = nil; fullRedraw = true; uiDirty = true
+        modal = nil; dirtyFull = true
         if cb then cb(val) end
       elseif x >= b.mx + 12 and x <= b.mx + 23 then
-        modal = nil; fullRedraw = true; uiDirty = true
-      end
-    end
-  elseif modal.kind == "BROWSER" then
-    if x < b.mx or x >= b.mx + b.mw or y < b.my or y >= b.my + b.mh then
-      modal = nil; fullRedraw = true; uiDirty = true; return
-    end
-    if y == b.my + b.mh - 2 and x >= b.mx + b.mw - 12 and x <= b.mx + b.mw - 2 then
-      modal = nil; fullRedraw = true; uiDirty = true; return
-    end
-    local r = y - (b.my + 3)
-    if r >= 1 and r <= b.rows then
-      local idx = modal.scroll + r - 1
-      if modal.filtered[idx] then
-        local picked = modal.filtered[idx]
-        modal = nil; fullRedraw = true; uiDirty = true
-        addItemFlow(picked.name, picked.dmg, picked.label)
+        modal = nil; dirtyFull = true
       end
     end
   elseif modal.kind == "SETTINGS" then
     if x < b.mx or x >= b.mx + b.mw or y < b.my or y >= b.my + b.mh then
-      saveData(); modal = nil; fullRedraw = true; uiDirty = true; return
+      saveData(); modal = nil; dirtyFull = true; return
     end
-    if y == b.my + b.mh - 2 and x >= b.mx + b.mw - 18 and x <= b.mx + b.mw - 1 then
-      saveData(); modal = nil; fullRedraw = true; uiDirty = true; return
+    if y == b.my + b.mh - 2 and x >= b.mx + b.mw - 23 and x <= b.mx + b.mw - 1 then
+      saveData(); modal = nil; dirtyFull = true; return
     end
     local idx = y - (b.my + 2)
     if idx >= 1 and idx <= #modal.fields then
       modal.sel = idx
       local f = modal.fields[idx]
-      if x >= b.mx + 35 and x <= b.mx + 39 then
+      if x >= b.mx + 37 and x <= b.mx + 41 then
         cfg[f.key] = math.max(f.min, cfg[f.key] - f.step)
-      elseif x >= b.mx + 44 and x <= b.mx + 48 then
+      elseif x >= b.mx + 46 and x <= b.mx + 50 then
         cfg[f.key] = cfg[f.key] + f.step
       end
-      uiDirty = true
+      drawModal()
     end
   end
 end
 
 local function triggerAction(id)
-  if id == "ADD_AE" then
-    openBrowser()
-  elseif id == "ADD_SLOT" then
+  if id == "ADD_SLOT" then
     addFromSlot1()
+  elseif id == "ADD_ID" then
+    addById()
   elseif selectedIdx and items[selectedIdx] then
     local it = items[selectedIdx]
-    if id == "EDIT" then
-      openPrompt("EDIT TARGET", "New target for " .. trunc(it.label, 24) .. ":", tostring(it.target), function(tVal)
+    if id == "EDIT_TGT" then
+      openPrompt("ИЗМЕНИТЬ ЦЕЛЬ", "Новый лимит (Target) для " .. trunc(it.label, 22) .. ":", tostring(it.target), function(tVal)
         local t = tonumber(tVal)
-        if t and t >= 1 then it.target = math.floor(t) end
-        openPrompt("EDIT BATCH", "New batch size:", tostring(it.batch), function(bVal)
-          local b = tonumber(bVal)
-          if b and b >= 1 then it.batch = math.floor(b) end
+        if t and t >= 1 then
+          it.target = math.floor(t)
           it.nextCheck = 0
           saveData()
-          logMsg("Updated: " .. trunc(it.label, 22), "ACC")
-        end)
+          logMsg("Цель: " .. it.target .. "x " .. trunc(it.label, 20), "ACC")
+          dirtyList = true; dirtyTabs = true
+        end
+      end)
+    elseif id == "EDIT_BAT" then
+      openPrompt("ИЗМЕНИТЬ ПАЧКУ (BATCH)", "Размер пачки для " .. trunc(it.label, 22) .. ":", tostring(it.batch), function(bVal)
+        local b = tonumber(bVal)
+        if b and b >= 1 then
+          it.batch = math.floor(b)
+          it.nextCheck = 0
+          saveData()
+          logMsg("Пачка: " .. it.batch .. "x " .. trunc(it.label, 20), "ACC")
+          dirtyList = true
+        end
       end)
     elseif id == "CRAFT_1" then
-      if ensureAE() then
+      if ae or connectAE() then
         refreshPowerAndCpus()
         local freeCpus = {}
         for _, c in ipairs(aeCpus) do if not c.busy then freeCpus[#freeCpus + 1] = c.name end end
@@ -1222,56 +1131,70 @@ local function triggerAction(id)
     elseif id == "PAUSE" then
       it.paused = not it.paused
       saveData()
-      logMsg((it.paused and "Paused: " or "Resumed: ") .. trunc(it.label, 22), it.paused and "WARN" or "OK")
+      dirtyList = true; dirtyTabs = true
+      logMsg((it.paused and "Пауза: " or "Возобновлен: ") .. trunc(it.label, 22), it.paused and "WARN" or "OK")
     elseif id == "PRIO" then
       it.prio = ((it.prio or 2) % 3) + 1
       saveData()
+      dirtyList = true
     elseif id == "DEL" then
-      logMsg("Removed: " .. trunc(it.label, 24), "ERR")
+      logMsg("Удален: " .. trunc(it.label, 24), "ERR")
       table.remove(items, selectedIdx)
       selectedIdx = nil
       saveData()
+      dirtyList = true; dirtyTabs = true
     end
   end
-  uiDirty = true
 end
 
 local function handleTouch(x, y)
   if modal then handleModalTouch(x, y); return end
 
   if y >= 1 and y <= HEADER_H then
-    if x >= W - 36 and x <= W - 24 then
-      running = not running
-      if running then lastCraftTime = 0 end
-      saveData()
-      logMsg(running and "CORE STARTED" or "CORE PAUSED", running and "OK" or "WARN")
-      uiDirty = true
-      return
-    elseif x >= W - 22 and x <= W - 11 then
-      modal = { kind = "SETTINGS", sel = 1 }
-      uiDirty = true
-      return
-    elseif x >= W - 9 and x <= W then
-      saveData()
-      gpu.setBackground(0x000000)
-      gpu.setForeground(0xFFFFFF)
-      term.clear()
-      os.exit()
+    for _, hr in ipairs(hdrRegions) do
+      if x >= hr.x1 and x <= hr.x2 then
+        if hr.id == "REFRESH" then
+          if ae or connectAE() then
+            refreshPowerAndCpus()
+            for _, it in ipairs(items) do scanOneItem(it) end
+            logMsg("Данные обновлены", "ACC")
+            dirtyList = true; dirtyHeader = true; dirtyTabs = true
+          end
+        elseif hr.id == "TOGGLE" then
+          running = not running
+          if running then lastCraftTime = 0 end
+          saveData()
+          logMsg(running and "АВТОКРАФТ ЗАПУЩЕН" or "АВТОКРАФТ ОСТАНОВЛЕН", running and "OK" or "WARN")
+          dirtyHeader = true; dirtyList = true; dirtyTabs = true
+        elseif hr.id == "SETTINGS" then
+          modal = { kind = "SETTINGS", sel = 1 }
+          drawModal()
+        elseif hr.id == "EXIT" then
+          saveData()
+          gpu.setBackground(0x000000)
+          gpu.setForeground(0xFFFFFF)
+          term.clear()
+          os.exit()
+        end
+        return
+      end
     end
+    return
   end
 
   if y == TAB_Y then
     for _, r in ipairs(tabRegions) do
       if x >= r.x1 and x <= r.x2 then
         if r.tab then
-          activeTab = r.tab; scroll = 1; uiDirty = true
+          activeTab = r.tab; scroll = 1; dirtyTabs = true; dirtyList = true
         elseif r.action == "SORT" then
-          sortMode = (sortMode == "PRIO" and "PCT") or (sortMode == "PCT" and "NAME") or "PRIO"
-          uiDirty = true
+          sortMode = (sortMode == "ПРИОР" and "%") or (sortMode == "%" and "ИМЯ") or "ПРИОР"
+          dirtyTabs = true; dirtyList = true
         elseif r.action == "SEARCH" then
-          openPrompt("FILTER", "Search item name (empty = clear):", searchQuery, function(q)
+          openPrompt("ПОИСК", "Название предмета (пусто = сброс):", searchQuery, function(q)
             searchQuery = q or ""
             scroll = 1
+            dirtyTabs = true; dirtyList = true
           end)
         end
         return
@@ -1285,17 +1208,20 @@ local function handleTouch(x, y)
         local it = items[selectedIdx]
         if sr.id == "TGT_UP" then
           it.target = math.max(1, math.floor(it.target * 1.5))
-          saveData(); uiDirty = true
         elseif sr.id == "TGT_DN" then
           it.target = math.max(1, math.floor(it.target * 0.75))
-          saveData(); uiDirty = true
+        elseif sr.id == "BAT_UP" then
+          it.batch = math.max(1, it.batch * 2)
+        elseif sr.id == "BAT_DN" then
+          it.batch = math.max(1, math.floor(it.batch / 2))
         end
+        saveData(); dirtyList = true; dirtyTabs = true
         return
       end
     end
   end
 
-  if activeTab ~= "CPUS" and x <= MAIN_W and y > LIST_Y and y < LIST_Y + LIST_H then
+  if activeTab ~= "ЦП" and x <= MAIN_W and y > LIST_Y and y < LIST_Y + LIST_H then
     local filtered = getFilteredIndices()
     local fIdx = scroll + (y - LIST_Y) - 1
     if filtered[fIdx] then
@@ -1303,7 +1229,7 @@ local function handleTouch(x, y)
     else
       selectedIdx = nil
     end
-    uiDirty = true
+    dirtyList = true
     return
   end
 
@@ -1315,66 +1241,56 @@ local function handleTouch(x, y)
   end
 end
 
--------------------- MAIN LOOP (10Hz NON-BLOCKING) --------------------
+-------------------- ГЛАВНЫЙ ЦИКЛ (10Hz БЕЗ ЛАГОВ) --------------------
 local function main()
   term.clear()
   loadData()
-  logMsg("AE2 HYPERION READY", "ACC")
+  connectAE()
+  logMsg("HYPERION ЗАПУЩЕН (" .. aeKind .. ")", "ACC")
   renderUI()
 
-  if ensureAE() then
+  if ae then
     refreshPowerAndCpus()
     renderUI()
   end
 
   while true do
-    if uiDirty then renderUI() end
+    renderUI()
 
     local ev, _, a, b, c = event.pull(0.1)
 
     if ev == "touch" then
       handleTouch(a, b)
-    elseif ev == "scroll" then
-      if modal and modal.kind == "BROWSER" then
-        local dir = -c
-        modal.scroll = math.max(1, math.min(math.max(1, #modal.filtered - 10), modal.scroll + dir * 2))
-        uiDirty = true
-      elseif not modal then
-        scroll = math.max(1, scroll - c * 2)
-        uiDirty = true
-      end
+    elseif ev == "scroll" and not modal then
+      scroll = math.max(1, scroll - c * 2)
+      dirtyList = true
     elseif ev == "key_down" then
       if modal then
         handleModalKey(a, b)
       else
         if b == 200 then
-          scroll = math.max(1, scroll - 1); uiDirty = true
+          scroll = math.max(1, scroll - 1); dirtyList = true
         elseif b == 208 then
-          scroll = scroll + 1; uiDirty = true
+          scroll = scroll + 1; dirtyList = true
         elseif b == 201 then
-          scroll = math.max(1, scroll - (LIST_H - 2)); uiDirty = true
+          scroll = math.max(1, scroll - (LIST_H - 2)); dirtyList = true
         elseif b == 209 then
-          scroll = scroll + (LIST_H - 2); uiDirty = true
+          scroll = scroll + (LIST_H - 2); dirtyList = true
         elseif b == 53 then
-          openPrompt("FILTER", "Search item name (empty = clear):", searchQuery, function(q)
-            searchQuery = q or ""; scroll = 1
+          openPrompt("ПОИСК", "Название предмета (пусто = сброс):", searchQuery, function(q)
+            searchQuery = q or ""; scroll = 1; dirtyTabs = true; dirtyList = true
           end)
         elseif b == 28 then
           running = not running
           if running then lastCraftTime = 0 end
           saveData()
-          logMsg(running and "CORE STARTED" or "CORE PAUSED", running and "OK" or "WARN")
-          uiDirty = true
+          logMsg(running and "АВТОКРАФТ ЗАПУЩЕН" or "АВТОКРАФТ ОСТАНОВЛЕН", running and "OK" or "WARN")
+          dirtyHeader = true; dirtyList = true; dirtyTabs = true
         end
       end
-    elseif ev == "clipboard" and modal and (modal.kind == "PROMPT" or modal.kind == "BROWSER") then
-      if modal.kind == "PROMPT" then
-        modal.buf = modal.buf .. tostring(a or "")
-      else
-        modal.query = modal.query .. tostring(a or "")
-        filterBrowser()
-      end
-      uiDirty = true
+    elseif ev == "clipboard" and modal and modal.kind == "PROMPT" then
+      modal.buf = modal.buf .. tostring(a or "")
+      drawModal()
     elseif ev == "interrupted" then
       saveData()
       gpu.setBackground(0x000000)
@@ -1385,13 +1301,11 @@ local function main()
 
     local now = computer.uptime()
 
-    -- Refresh AE2 power & CPUs every 2.5s
-    if now - lastStatTime >= 2.5 then
+    if now - lastStatTime >= 3.0 then
       refreshPowerAndCpus()
       lastStatTime = now
     end
 
-    -- Incremental 1-item-per-step inventory scan (never blocks UI)
     if #items > 0 then
       local stepDelay = math.max(0.25, cfg.scanInterval / #items)
       if now - lastScanStep >= stepDelay then
@@ -1402,7 +1316,6 @@ local function main()
       end
     end
 
-    -- Non-blocking 1-craft-per-tick scheduler
     if running and (now - lastCraftTime >= cfg.craftInterval) then
       processCraft()
       lastCraftTime = now
@@ -1415,5 +1328,5 @@ if not ok then
   gpu.setBackground(0x000000)
   gpu.setForeground(0xFF4D6D)
   term.clear()
-  io.stderr:write("HYPERION CRASH:\n" .. tostring(err) .. "\n")
+  io.stderr:write("ОШИБКА HYPERION:\n" .. tostring(err) .. "\n")
 end
