@@ -76,6 +76,14 @@ local dirtyBtns   = true
 local dirtyLogs   = true
 local modal       = nil
 
+local lastBgRender  = 0
+local forceRender   = true
+local rowCache      = {}
+local listHdrDrawn  = false
+local lastSideKey   = nil
+local lastPageSig   = nil
+local chromeDrawn   = false
+
 -------------------- УТИЛИТЫ --------------------
 local function safe(fn, ...)
   if fn == nil then return nil end
@@ -326,9 +334,11 @@ local function stackMatchesItem(s, it)
 
   if sn == it.name then return true end
 
-  local itShort = tostring(it.name):match(":(.+)$") or tostring(it.name)
-  local sShort  = sn and (tostring(sn):match(":(.+)$") or tostring(sn)) or ""
-  if sShort ~= "" and sShort == itShort then return true end
+  if not tostring(it.name):find(":", 1, true) then
+    local itShort = tostring(it.name)
+    local sShort  = sn and (tostring(sn):match(":(.+)$") or tostring(sn)) or ""
+    if sShort ~= "" and sShort == itShort then return true end
+  end
 
   if it.label and it.label ~= "" and cleanLabel(s.label) == it.label then return true end
   return false
@@ -342,7 +352,7 @@ local function upgradeItemMeta(it, s)
     it.name = sn
     changed = true
   end
-  if not it.customLabel and s.label and s.label ~= "" and (it.label == it.name:match(":(.+)$") or it.label == sn) then
+  if not it.customLabel and s.label and s.label ~= "" and (it.label == it.name or it.label == it.name:match(":(.+)$") or it.label == sn) then
     it.label = cleanLabel(s.label)
     changed = true
   end
@@ -724,8 +734,11 @@ local lastTotalFiltered = 0
 
 -------------------- ПАНЕЛИ --------------------
 local function drawHeader()
-  fillRect(1, 1, W, HEADER_H, " ", C.TEXT, C.HEADER)
-  drawText(1, 3, string.rep("─", W), C.BORDER, C.HEADER)
+  if not chromeDrawn then
+    fillRect(1, 1, W, 1, " ", C.TEXT, C.HEADER)
+    drawText(1, 3, string.rep("─", W), C.BORDER, C.HEADER)
+  end
+  fillRect(1, 2, W, 1, " ", C.TEXT, C.HEADER)
 
   local compact = (W < 104)
   drawText(2, 2, "▎", C.ACCENT, C.HEADER)
@@ -783,10 +796,10 @@ local function drawHeader()
 end
 
 local function drawTabBar()
-  fillRect(1, TAB_Y, W, 1, " ", C.TEXT, C.BG)
   tabRegions = {}
   local counts = getCounts()
   local tabList = (viewMode == "MONITOR") and TABS_MONITOR or TABS_ITEMS
+  drawText(1, TAB_Y, " ", C.TEXT, C.BG)
   local x = 2
   for _, t in ipairs(tabList) do
     local tName = (t == "АКТИВ" and viewMode == "MONITOR") and "В РАБОТЕ" or t
@@ -796,36 +809,56 @@ local function drawTabBar()
     local bg = active and C.ACCENT or C.BTN
     drawText(x, TAB_Y, label, fg, bg)
     tabRegions[#tabRegions + 1] = { tab = t, x1 = x, x2 = x + unicode.len(label) - 1, y = TAB_Y }
-    x = x + unicode.len(label) + 1
+    x = x + unicode.len(label)
+    drawText(x, TAB_Y, " ", C.TEXT, C.BG)
+    x = x + 1
   end
 
+  drawText(x, TAB_Y, " ", C.TEXT, C.BG)
   local sortTxt = " СОРТ:" .. sortMode .. " "
   drawText(x + 1, TAB_Y, sortTxt, C.ACCENT2, C.BTN)
   tabRegions[#tabRegions + 1] = { action = "SORT", x1 = x + 1, x2 = x + unicode.len(sortTxt), y = TAB_Y }
-  x = x + unicode.len(sortTxt) + 2
+  x = x + unicode.len(sortTxt) + 1
+  drawText(x, TAB_Y, " ", C.TEXT, C.BG)
+  x = x + 1
 
   local sW = math.max(1, W - x)
   if sW >= 6 then
     local sTxt = searchQuery == "" and "Поиск (/)..." or ("/" .. searchQuery)
     drawText(x, TAB_Y, padR(sTxt, sW), searchQuery == "" and C.MUTED or C.ACCENT, C.PANEL)
     tabRegions[#tabRegions + 1] = { action = "SEARCH", x1 = x, x2 = x + sW - 1, y = TAB_Y }
+  elseif x <= W then
+    fillRect(x, TAB_Y, W - x + 1, 1, " ", C.TEXT, C.BG)
   end
 
-  drawText(1, TAB_Y + 1, string.rep("─", W), C.BORDER, C.BG)
+  if not chromeDrawn then
+    drawText(1, TAB_Y + 1, string.rep("─", W), C.BORDER, C.BG)
+  end
 end
 
 local function drawSidebar()
   if not HAS_SIDEBAR then return end
   local sx = MAIN_W + 2
+  local it = selectedIdx and items[selectedIdx]
+  local ramPct = freeRamPct()
+  local sideKey = it and string.format("%d|%s|%s|%d|%d|%d|%d|%d|%s|%d|%d",
+    selectedIdx, tostring(it.label), tostring(it.name), it.dmg or 0,
+    it.current or 0, it.target or 0, it.batch or 0, it.prio or 2,
+    aeKind, cfg.reserveCpus, ramPct)
+    or string.format("NONE|%s|%d|%d", aeKind, cfg.reserveCpus, ramPct)
+
+  if lastSideKey == sideKey then return end
+  lastSideKey = sideKey
+
   sideRegions = {}
-  for y = LIST_Y, LIST_Y + LIST_H - 1 do
-    drawText(MAIN_W + 1, y, "│", C.BORDER, C.BG)
+  if not chromeDrawn then
+    for y = LIST_Y, LIST_Y + LIST_H - 1 do
+      drawText(MAIN_W + 1, y, "│", C.BORDER, C.BG)
+    end
   end
   fillRect(sx, LIST_Y, SIDE_W - 1, LIST_H, " ", C.TEXT, C.PANEL)
   drawText(sx + 1, LIST_Y, "▎ ИНСПЕКТОР", C.ACCENT, C.PANEL)
   drawText(sx + 1, LIST_Y + 1, string.rep("─", SIDE_W - 3), C.BORDER, C.PANEL)
-
-  local it = selectedIdx and items[selectedIdx]
   if not it then
     drawText(sx + 1, LIST_Y + 3, "Нажмите на предмет в списке,", C.MUTED, C.PANEL)
     drawText(sx + 1, LIST_Y + 4, "чтобы увидеть подробности", C.MUTED, C.PANEL)
@@ -867,6 +900,8 @@ local function drawSidebar()
 end
 
 local function drawCpuView()
+  rowCache = {}
+  listHdrDrawn = false
   fillRect(1, LIST_Y, MAIN_W, LIST_H, " ", C.TEXT, C.BG)
   drawText(3, LIST_Y, padR("ИМЯ ЦП", 26) .. padR("ПАМЯТЬ", 14) .. padR("СОПРОЦ.", 10) .. "СТАТУС", C.MUTED, C.BG)
   for i = 1, math.min(#aeCpus, LIST_H - 2) do
@@ -886,6 +921,11 @@ end
 local function drawItemList()
   if activeTab == "ЦП" then
     lastTotalFiltered = 0
+    local pageSig = viewMode .. "|CPU"
+    if pageSig ~= lastPageSig then
+      lastPageSig = pageSig
+      dirtyBtns = true
+    end
     drawCpuView()
     return
   end
@@ -893,16 +933,25 @@ local function drawItemList()
   local filtered = getFilteredIndices()
   local total = #filtered
   lastTotalFiltered = total
-  local rows = LIST_H - 1
+  local rows = math.max(1, LIST_H - 1)
   if scroll > math.max(1, total - rows + 1) then
     scroll = math.max(1, total - rows + 1)
   end
 
-  fillRect(1, LIST_Y, MAIN_W, LIST_H, " ", C.TEXT, C.BG)
+  local totalPages = math.max(1, math.ceil(math.max(1, total) / rows))
+  local curPage = math.min(totalPages, math.floor((scroll - 1) / rows) + 1)
+  local pageSig = string.format("%s|%d|%d|%d", viewMode, curPage, totalPages, #items)
+  if pageSig ~= lastPageSig then
+    lastPageSig = pageSig
+    dirtyBtns = true
+  end
 
   local nameW = math.max(14, MAIN_W - 58)
-  local hdr = "  " .. padR("ПРИОР", 6) .. padR("ПРЕДМЕТ", nameW) .. padR("ЗАПАС / ЦЕЛЬ", 16) .. padR("ПРОГРЕСС", 12) .. padR("ПАЧКА", 8) .. "СТАТУС"
-  drawText(1, LIST_Y, padR(hdr, MAIN_W), C.MUTED, C.BG)
+  if not listHdrDrawn then
+    local hdr = "  " .. padR("ПРИОР", 6) .. padR("ПРЕДМЕТ", nameW) .. padR("ЗАПАС / ЦЕЛЬ", 16) .. padR("ПРОГРЕСС", 12) .. padR("ПАЧКА", 8) .. "СТАТУС"
+    drawText(1, LIST_Y, padR(hdr, MAIN_W), C.MUTED, C.BG)
+    listHdrDrawn = true
+  end
 
   local prioLabels = { "ВЫС  ", "НОРМ ", "НИЗ  " }
   local prioCols   = { C.ERR, C.ACCENT2, C.MUTED }
@@ -914,47 +963,66 @@ local function drawItemList()
     if realIdx and items[realIdx] then
       local it = items[realIdx]
       local isSel = (realIdx == selectedIdx)
-      local bg = isSel and C.SELECT or C.BG
-      fillRect(1, y, MAIN_W, 1, " ", C.TEXT, bg)
+      local rKey = string.format("%d|%s|%d|%s|%d|%d|%d|%s|%s|%s|%s",
+        realIdx, tostring(isSel), it.prio or 2, tostring(it.label),
+        it.current or 0, it.target or 0, it.batch or 0,
+        tostring(it.paused), tostring(it.warned), tostring(it.is_waiting), tostring(running))
 
-      local x = 2
-      local p = it.prio or 2
-      drawText(x, y, prioLabels[p] or "НОРМ ", prioCols[p] or C.TEXT, bg)
-      x = x + 6
+      if rowCache[r] ~= rKey then
+        rowCache[r] = rKey
+        local bg = isSel and C.SELECT or C.BG
 
-      drawText(x, y, padR(it.label, nameW - 1), isSel and C.ACCENT or C.TEXT, bg)
-      x = x + nameW
+        drawText(1, y, " ", C.TEXT, bg)
+        local x = 2
+        local p = it.prio or 2
+        drawText(x, y, padR(prioLabels[p] or "НОРМ ", 6), prioCols[p] or C.TEXT, bg)
+        x = x + 6
 
-      local ratio = fmtNum(it.current) .. "/" .. fmtNum(it.target)
-      local pct = (it.target > 0) and math.min(100, math.floor((it.current / it.target) * 100)) or 100
-      local ratioCol = (it.current >= it.target) and C.OK or C.ACCENT
-      drawText(x, y, padR(ratio, 16), ratioCol, bg)
-      x = x + 16
+        drawText(x, y, padR(it.label, nameW - 1) .. " ", isSel and C.ACCENT or C.TEXT, bg)
+        x = x + nameW
 
-      drawProgressBar(x, y, 10, pct, (it.current >= it.target) and C.OK or C.ACCENT2, bg)
-      x = x + 12
+        local ratio = fmtNum(it.current) .. "/" .. fmtNum(it.target)
+        local pct = (it.target > 0) and math.min(100, math.floor((it.current / it.target) * 100)) or 100
+        local ratioCol = (it.current >= it.target) and C.OK or C.ACCENT
+        drawText(x, y, padR(ratio, 16), ratioCol, bg)
+        x = x + 16
 
-      drawText(x, y, padR(fmtNum(it.batch), 8), C.MUTED, bg)
-      x = x + 8
+        drawProgressBar(x, y, 10, pct, (it.current >= it.target) and C.OK or C.ACCENT2, bg)
+        drawText(x + 10, y, "  ", C.TEXT, bg)
+        x = x + 12
 
-      local st, stCol = "[ГОТОВ] ", C.OK
-      if it.paused then st, stCol = "[ПАУЗА] ", C.ERR
-      elseif it.warned then st, stCol = "[НЕТ ШАБ]", C.ERR
-      elseif it.is_waiting then st, stCol = "[КРАФТ] ", C.WARN
-      elseif it.current < it.target then
-        st, stCol = running and "[ОЧЕРЕДЬ]" or "[НУЖНО] ", running and C.ACCENT2 or C.MUTED
+        drawText(x, y, padR(fmtNum(it.batch), 8), C.MUTED, bg)
+        x = x + 8
+
+        local st, stCol = "[ГОТОВ] ", C.OK
+        if it.paused then st, stCol = "[ПАУЗА] ", C.ERR
+        elseif it.warned then st, stCol = "[НЕТ ШАБ]", C.ERR
+        elseif it.is_waiting then st, stCol = "[КРАФТ] ", C.WARN
+        elseif it.current < it.target then
+          st, stCol = running and "[ОЧЕРЕДЬ]" or "[НУЖНО] ", running and C.ACCENT2 or C.MUTED
+        end
+        local remW = MAIN_W - x + 1
+        if remW > 0 then
+          drawText(x, y, padR(st, remW), stCol, bg)
+        end
       end
-      drawText(x, y, st, stCol, bg)
+    else
+      if total == 0 and r == 2 then
+        local emptyKey = "EMPTY_MSG|" .. tostring(activeTab) .. "|" .. tostring(#items > 0)
+        if rowCache[r] ~= emptyKey then
+          rowCache[r] = emptyKey
+          local msg = (activeTab == "АКТИВ" and #items > 0)
+            and "  Сейчас ничего не крафтится. Нажмите [ ПРЕДМЕТЫ ] внизу, чтобы открыть весь список."
+            or  "  Список пуст. Положите предмет в МЭ Интерфейс и нажмите [+ ИНТЕРФЕЙС], или [+ ПО ID]."
+          drawText(1, y, padR(msg, MAIN_W), C.MUTED, C.BG)
+        end
+      elseif rowCache[r] ~= "EMPTY" then
+        rowCache[r] = "EMPTY"
+        fillRect(1, y, MAIN_W, 1, " ", C.TEXT, C.BG)
+      end
     end
   end
 
-  if total == 0 then
-    if activeTab == "АКТИВ" and #items > 0 then
-      drawText(3, LIST_Y + 2, "Сейчас ничего не крафтится. Нажмите [ ПРЕДМЕТЫ ] внизу, чтобы открыть весь список.", C.MUTED, C.BG)
-    else
-      drawText(3, LIST_Y + 2, "Список пуст. Положите предмет в МЭ Интерфейс и нажмите [+ ИНТЕРФЕЙС], или [+ ПО ID].", C.MUTED, C.BG)
-    end
-  end
   drawSidebar()
 end
 
@@ -1017,13 +1085,17 @@ local function drawButtons()
 end
 
 local function drawLogs()
-  fillRect(1, LOG_Y - 1, W, LOG_H + 2, " ", C.TEXT, C.BG)
-  drawText(1, LOG_Y - 1, string.rep("═", W), C.BORDER, C.BG)
-  drawText(2, LOG_Y, "ЖУРНАЛ СЕТИ (" .. aeKind .. ")", C.MUTED, C.BG)
-  for i = 1, math.min(#logs, LOG_H) do
-    local l = logs[#logs - math.min(#logs, LOG_H) + i]
+  if not chromeDrawn then
+    drawText(1, LOG_Y - 1, string.rep("═", W), C.BORDER, C.BG)
+  end
+  drawText(1, LOG_Y, padR(" ЖУРНАЛ СЕТИ (" .. aeKind .. ")", W), C.MUTED, C.BG)
+  local maxShow = math.min(#logs, LOG_H)
+  for i = 1, LOG_H do
+    local l = (i <= maxShow) and logs[#logs - maxShow + i] or nil
     if l then
-      drawText(2, LOG_Y + i, l.tag .. " " .. trunc(l.text, W - 10), l.color, C.BG)
+      drawText(1, LOG_Y + i, padR(" " .. l.tag .. " " .. trunc(l.text, W - 10), W), l.color, C.BG)
+    else
+      drawText(1, LOG_Y + i, string.rep(" ", W), C.TEXT, C.BG)
     end
   end
 end
@@ -1073,22 +1145,51 @@ local function drawModal()
   end
 end
 
-local function renderUI()
+local function renderUI(immediate)
+  if modal then
+    if dirtyFull then
+      fillRect(1, 1, W, H, " ", C.TEXT, C.BG)
+      dirtyFull = false
+      chromeDrawn = false
+      rowCache = {}
+      listHdrDrawn = false
+      lastSideKey = nil
+      lastPageSig = nil
+      drawHeader(); drawTabBar(); drawItemList(); drawButtons(); drawLogs()
+      chromeDrawn = true
+      dirtyHeader = false; dirtyTabs = false; dirtyList = false; dirtyBtns = false; dirtyLogs = false
+      drawModal()
+    end
+    return
+  end
+
+  local now = computer.uptime()
+  if not immediate and not forceRender and not dirtyFull then
+    if now - lastBgRender < 1.0 then return end
+  end
+
+  local didDraw = false
   if dirtyFull then
     fillRect(1, 1, W, H, " ", C.TEXT, C.BG)
     dirtyFull = false
+    chromeDrawn = false
+    rowCache = {}
+    listHdrDrawn = false
+    lastSideKey = nil
+    lastPageSig = nil
     dirtyHeader = true; dirtyTabs = true; dirtyList = true; dirtyBtns = true; dirtyLogs = true
   end
-  if dirtyHeader then drawHeader(); dirtyHeader = false end
-  if dirtyTabs   then drawTabBar(); dirtyTabs = false end
-  if dirtyList   then
-    drawItemList()
-    dirtyList = false
-    dirtyBtns = true
+  if dirtyHeader then drawHeader(); dirtyHeader = false; didDraw = true end
+  if dirtyTabs   then drawTabBar(); dirtyTabs = false; didDraw = true end
+  if dirtyList   then drawItemList(); dirtyList = false; didDraw = true end
+  if dirtyBtns   then drawButtons(); dirtyBtns = false; didDraw = true end
+  if dirtyLogs   then drawLogs(); dirtyLogs = false; didDraw = true end
+
+  if didDraw then
+    chromeDrawn = true
+    lastBgRender = now
+    forceRender = false
   end
-  if dirtyBtns   then drawButtons(); dirtyBtns = false end
-  if dirtyLogs   then drawLogs(); dirtyLogs = false end
-  if modal       then drawModal() end
 end
 
 -------------------- МОДАЛЬНЫЕ ДИАЛОГИ --------------------
@@ -1151,15 +1252,33 @@ end
 
 local function addById()
   openPrompt("ДОБАВИТЬ ПО ID", "ID предмета (напр. minecraft:iron_ingot или mod:item:2):", "", function(rawId)
+    rawId = cleanLabel(rawId):match("^%s*(.-)%s*$")
     if not rawId or rawId == "" then return end
     local name = rawId
     local dmg = 0
-    local a, b, c = rawId:match("^([^:]+):([^:]+):(%d+)$")
-    if a and b and c then
-      name = a .. ":" .. b
-      dmg = tonumber(c) or 0
+    local base, meta = rawId:match("^(.-:.-):(%d+)$")
+    if base and meta then
+      name = base
+      dmg = tonumber(meta) or 0
     end
-    local label = name:match(":(.+)$") or name
+    local label = name
+    if ae or connectAE() then
+      if ae.getItemsInNetwork ~= nil then
+        local res = safe(ae.getItemsInNetwork, { name = name, damage = dmg })
+        if type(res) == "table" and res[1] and res[1].label and res[1].label ~= "" then
+          label = cleanLabel(res[1].label)
+        end
+      end
+      if label == name and ae.getCraftables ~= nil then
+        local res = safe(ae.getCraftables, { name = name, damage = dmg })
+        if type(res) == "table" and res[1] and res[1].getItemStack ~= nil then
+          local st = safe(res[1].getItemStack)
+          if type(st) == "table" and st.label and st.label ~= "" then
+            label = cleanLabel(st.label)
+          end
+        end
+      end
+    end
     addItemFlow(name, dmg, label)
   end)
 end
@@ -1431,24 +1550,27 @@ local function main()
   loadData()
   connectAE()
   logMsg("HYPERION ЗАПУЩЕН (" .. aeKind .. ", Своб.ОЗУ " .. freeRamPct() .. "%)", "ACC")
-  renderUI()
+  renderUI(true)
 
   if ae then
     refreshPowerAndCpus()
-    renderUI()
+    renderUI(true)
   end
 
   while not quitRequested do
-    renderUI()
+    renderUI(false)
 
     local ev, _, a, b, c = event.pull(0.1)
 
     if ev == "touch" then
+      forceRender = true
       handleTouch(a, b)
     elseif ev == "scroll" and not modal then
+      forceRender = true
       scroll = math.max(1, scroll - c * 2)
       dirtyList = true
     elseif ev == "key_down" then
+      forceRender = true
       if modal then
         handleModalKey(a, b)
       else
@@ -1489,7 +1611,7 @@ local function main()
     end
 
     if #items > 0 then
-      local stepDelay = math.max(0.25, cfg.scanInterval / #items)
+      local stepDelay = math.max(0.35, cfg.scanInterval / #items)
       if now - lastScanStep >= stepDelay then
         if scanIdx > #items then scanIdx = 1 end
         scanOneItem(items[scanIdx])
