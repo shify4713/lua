@@ -93,9 +93,7 @@ local function safe(fn, ...)
 end
 
 local function cleanLabel(str)
-  str = tostring(str or "")
-  str = str:gsub("§[%da-fk-orA-FK-OR]", ""):gsub("§.", "")
-  return str
+  return tostring(str or "")
 end
 
 local function freeRamPct()
@@ -344,24 +342,6 @@ local function stackMatchesItem(s, it)
   return false
 end
 
-local function upgradeItemMeta(it, s)
-  if type(s) ~= "table" then return end
-  local changed = false
-  local sn = s.name or s.id
-  if sn and sn ~= it.name and tostring(sn):find(":", 1, true) and not tostring(it.name):find(":", 1, true) then
-    it.name = sn
-    changed = true
-  end
-  if not it.customLabel and s.label and s.label ~= "" and (it.label == it.name or it.label == it.name:match(":(.+)$") or it.label == sn) then
-    it.label = cleanLabel(s.label)
-    changed = true
-  end
-  if changed then
-    saveData()
-    dirtyList = true
-  end
-end
-
 -------------------- ТОЧЕЧНЫЙ ПОИСК ШАБЛОНА --------------------
 local function findCraftObj(it)
   if not ae or ae.getCraftables == nil then return nil end
@@ -432,7 +412,6 @@ local function queryItemQty(it)
             if stackMatchesItem(s, it) then
               qty = qty + math.floor(tonumber(s.size or s.qty or s.count) or 0)
               matched = true
-              upgradeItemMeta(it, s)
             end
           end)
           if matched then return qty end
@@ -1261,25 +1240,7 @@ local function addById()
       name = base
       dmg = tonumber(meta) or 0
     end
-    local label = name
-    if ae or connectAE() then
-      if ae.getItemsInNetwork ~= nil then
-        local res = safe(ae.getItemsInNetwork, { name = name, damage = dmg })
-        if type(res) == "table" and res[1] and res[1].label and res[1].label ~= "" then
-          label = cleanLabel(res[1].label)
-        end
-      end
-      if label == name and ae.getCraftables ~= nil then
-        local res = safe(ae.getCraftables, { name = name, damage = dmg })
-        if type(res) == "table" and res[1] and res[1].getItemStack ~= nil then
-          local st = safe(res[1].getItemStack)
-          if type(st) == "table" and st.label and st.label ~= "" then
-            label = cleanLabel(st.label)
-          end
-        end
-      end
-    end
-    addItemFlow(name, dmg, label)
+    addItemFlow(name, dmg, name)
   end)
 end
 
