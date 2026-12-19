@@ -1,4 +1,5 @@
--- /home/obmen/installer.lua
+-- /home/obmen/installer.lua wget -f "https://raw.githubusercontent.com/shify4713/lua/refs/heads/main/TradeOre/installer.lua?t=1" /home/installer.lua
+
 local fs = require("filesystem")
 local internet = require("internet")
 local shell = require("shell")
