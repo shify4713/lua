@@ -1,6 +1,6 @@
 -- /obmen/installer.lua
 local internet = require("internet")
-local repo = "https://raw.githubusercontent.com/bogdanshtatskiy-cpu/me-shop/main/obmen/"
+local repo = "https://raw.githubusercontent.com/shify4713/lua/blob/main/TradeOre/"
 local files = {"config.lua", "me_logic.lua", "gui.lua", "main.lua"}
 
 print("=== УСТАНОВКА АВТО-ОБМЕННИКА ===")
