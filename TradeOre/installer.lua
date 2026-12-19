@@ -1,17 +1,89 @@
--- /obmen/installer.lua
+-- /home/obmen/installer.lua
+local fs = require("filesystem")
 local internet = require("internet")
-local repo = "https://raw.githubusercontent.com/shify4713/lua/refs/heads/main/TradeOre/"
-local files = {"config.lua", "me_logic.lua", "gui.lua", "main.lua"}
+local shell = require("shell")
 
-print("=== УСТАНОВКА АВТО-ОБМЕННИКА ===")
-for _, file in ipairs(files) do
-    io.write("Скачивание " .. file .. " ... ")
-    local success, response = pcall(internet.request, repo .. file)
-    if success then
-        local content = ""
-        for chunk in response do content = content .. chunk end
-        local f = io.open("/home/" .. file, "w")
-        if f then f:write(content); f:close(); print("[OK]") else print("[ОШИБКА]") end
-    else print("[ОШИБКА СЕТИ]") end
+local BASE_URL = "https://raw.githubusercontent.com/shify4713/lua/refs/heads/main/TradeOre/"
+local INSTALL_DIR = "/home/obmen"
+
+local FILES = {
+  "config.lua",
+  "me_logic.lua",
+  "gui.lua",
+  "main.lua",
+}
+
+local function download(url)
+  local ok, req = pcall(internet.request, url)
+  if not ok or not req then
+    return nil, "не удалось открыть запрос"
+  end
+
+  local chunks = {}
+  local read_ok, read_err = pcall(function()
+    for chunk in req do
+      if chunk then
+        chunks[#chunks + 1] = chunk
+      end
+    end
+  end)
+
+  if not read_ok then
+    return nil, tostring(read_err)
+  end
+
+  local data = table.concat(chunks)
+  if #data == 0 then
+    return nil, "пустой ответ"
+  end
+
+  -- Быстрая защита от HTML 404/страниц ошибок GitHub
+  if data:match("^%s*<!DOCTYPE") or data:match("^%s*<html") then
+    return nil, "получен HTML вместо Lua (проверь путь/ветку)"
+  end
+
+  return data
 end
-print("Установка завершена! Введите: main")
+
+local function install()
+  print("=== УСТАНОВКА АВТО-ОБМЕННИКА ===")
+  fs.makeDirectory(INSTALL_DIR)
+
+  for _, file in ipairs(FILES) do
+    io.write(string.format("Скачивание %-14s ", file))
+    local url = BASE_URL .. file
+    local content, err = download(url)
+
+    if not content then
+      print("[ОШИБКА: " .. err .. "]")
+      return false
+    end
+
+    local path = fs.concat(INSTALL_DIR, file)
+    local f, open_err = io.open(path, "w")
+    if not f then
+      print("[ОШИБКА ЗАПИСИ: " .. tostring(open_err) .. "]")
+      return false
+    end
+
+    f:write(content)
+    f:close()
+    print("[OK]")
+  end
+
+  -- Удобный лаунчер в /home/obmen.lua (чтобы запускать из любого места)
+  local launcher = io.open("/home/obmen.lua", "w")
+  if launcher then
+    launcher:write([[
+package.path = "/home/obmen/?.lua;" .. package.path
+dofile("/home/obmen/main.lua")
+]])
+    launcher:close()
+  end
+
+  print("Готово! Папка: " .. INSTALL_DIR)
+  print("Запуск: obmen  (или cd /home/obmen && main)")
+  return true
+end
+
+install()
