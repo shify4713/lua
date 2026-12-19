@@ -17,6 +17,8 @@ event.shouldInterrupt = function() return false end
 -- === БРОНЯ ОТ ГОНКИ ЗАГРУЗКИ (Ждем 5 секунд, пока прогрузятся МЭ сеть и чанки) ===
 os.sleep(5)
 
+local TRADES_FILE = "/home/trades.cfg"
+
 local me_ok, me_msg = me.init()
 local trades = {}
 local state = "main"
@@ -29,6 +31,32 @@ local isChestFull = false
 -- Переменные для анти-спама логов
 local last_err_msg = ""
 local last_err_time = 0
+
+local DEFAULT_TRADES = {
+    {input={name="IC2:blockOreCopper", damage=0}, output={name="IC2:itemIngotCopper", damage=0}, in_label="Медная руда", out_label="Медный слиток", ratio=2.5, stock=0},
+    {input={name="minecraft:redstone_ore", damage=0}, output={name="minecraft:redstone", damage=0}, in_label="Красная руда", out_label="Красная пыль", ratio=8, stock=0},
+    {input={name="minecraft:gold_ore", damage=0}, output={name="minecraft:gold_ingot", damage=0}, in_label="Золотая руда", out_label="Золотой слиток", ratio=2.5, stock=0},
+    {input={name="minecraft:iron_ore", damage=0}, output={name="minecraft:iron_ingot", damage=0}, in_label="Железная руда", out_label="Железный слиток", ratio=2.5, stock=0},
+    {input={name="minecraft:diamond_ore", damage=0}, output={name="minecraft:diamond", damage=0}, in_label="Алмазная руда", out_label="Алмаз", ratio=2.5, stock=0},
+    {input={name="minecraft:coal_ore", damage=0}, output={name="minecraft:coal", damage=0}, in_label="Угольная руда", out_label="Уголь", ratio=2.5, stock=0},
+    {input={name="dwcity:Thorium_ore", damage=0}, output={name="dwcity:Thorium_ingot", damage=0}, in_label="Ториевая руда", out_label="Ториевый слиток", ratio=2, stock=0},
+    {input={name="IC2:blockOreTin", damage=0}, output={name="IC2:itemIngotTin", damage=0}, in_label="Оловянная руда", out_label="Оловянный слиток", ratio=2.5, stock=0},
+    {input={name="ThermalFoundation:Ore", damage=3}, output={name="ThermalFoundation:material", damage=67}, in_label="Свинцовая руда", out_label="Свинцовый слиток", ratio=2.5, stock=0},
+    {input={name="ThermalFoundation:Ore", damage=4}, output={name="ThermalFoundation:material", damage=68}, in_label="Никелевая руда", out_label="Никелевый слиток", ratio=2.5, stock=0},
+    {input={name="minecraft:quartz_ore", damage=0}, output={name="minecraft:quartz", damage=0}, in_label="Кварцевая руда", out_label="Кварц", ratio=2.5, stock=0},
+    {input={name="minecraft:emerald_ore", damage=0}, output={name="minecraft:emerald", damage=0}, in_label="Изумрудная руда", out_label="Изумруд", ratio=2.5, stock=0},
+    {input={name="ThermalFoundation:Ore", damage=2}, output={name="ThermalFoundation:material", damage=66}, in_label="Серебряная руда", out_label="Серебряный слиток", ratio=2.5, stock=0},
+    {input={name="ThermalFoundation:Ore", damage=5}, output={name="ThermalFoundation:material", damage=69}, in_label="Платиновая руда", out_label="Платиновый слиток", ratio=2, stock=0},
+    {input={name="minecraft:lapis_ore", damage=0}, output={name="minecraft:dye", damage=4}, in_label="Лазуритовая руда", out_label="Лазурит", ratio=8, stock=0},
+    {input={name="DraconicEvolution:draconiumOre", damage=0}, output={name="DraconicEvolution:draconiumIngot", damage=0}, in_label="Дракониевая руда", out_label="Дракониевый слиток", ratio=2, stock=0},
+    {input={name="appliedenergistics2:tile.OreQuartz", damage=0}, output={name="appliedenergistics2:item.ItemMultiMaterial", damage=0}, in_label="Руда истинного кварца", out_label="Истинный кварц", ratio=2.5, stock=0},
+    {input={name="mcs_addons:tile.black_thorium", damage=0}, output={name="dwcity:Thorium_ingot", damage=0}, in_label="Тёмная ториевая", out_label="Торий", ratio=15, stock=0},
+    {input={name="mcs_addons:tile.black_draconium", damage=0}, output={name="DraconicEvolution:draconiumIngot", damage=0}, in_label="Тёмная дракониевая", out_label="Дракониевый слиток", ratio=60, stock=0},
+}
+
+local function cloneTable(tbl)
+    return serialization.unserialize(serialization.serialize(tbl))
+end
 
 local function formatUnixTime(unix)
     local z = math.floor(unix / 86400) + 719468
@@ -79,7 +107,7 @@ local function writeLog(action, details)
     local log_line = string.format("[%s] %s | %s", getRealTime(), action, details)
     local f = io.open("/home/obmen_logs.txt", "a")
     if f then f:write(log_line .. "\n"); f:close() end
-    
+
     local size = fs.size("/home/obmen_logs.txt")
     if size and size > 50000 then
         local logs = loadLogsLocal()
@@ -91,70 +119,55 @@ local function writeLog(action, details)
     end
 end
 
-local function loadTrades()
-    -- === Стартовые обмены (если файл пустой) ===
-if #trades == 0 then
-    trades = {
-        {input={name="IC2:copperOre", damage=0}, output={name="IC2:item.itemIngotCopper", damage=0}, in_label="Медная руда", out_label="Медный слиток", ratio=2.5, stock=0},
-        {input={name="minecraft:redstone_ore", damage=0}, output={name="minecraft:redstone", damage=0}, in_label="Красная руда", out_label="Красная пыль", ratio=8, stock=0},
-        {input={name="minecraft:gold_ore", damage=0}, output={name="minecraft:gold_ingot", damage=0}, in_label="Золотая руда", out_label="Золотой слиток", ratio=2.5, stock=0},
-        {input={name="minecraft:iron_ore", damage=0}, output={name="minecraft:iron_ingot", damage=0}, in_label="Железная руда", out_label="Железный слиток", ratio=2.5, stock=0},
-        {input={name="minecraft:diamond_ore", damage=0}, output={name="minecraft:diamond", damage=0}, in_label="Алмазная руда", out_label="Алмаз", ratio=2.5, stock=0},
-        {input={name="minecraft:coal_ore", damage=0}, output={name="minecraft:coal", damage=0}, in_label="Угольная руда", out_label="Уголь", ratio=2.5, stock=0},
-        {input={name="dwcity:Thorium_ore", damage=0}, output={name="dwcity:Thorium_ingot", damage=0}, in_label="Ториевая руда", out_label="Ториевый слиток", ratio=2, stock=0},
-        {input={name="IC2:tinOre", damage=0}, output={name="IC2:item.itemIngotTin", damage=0}, in_label="Оловянная руда", out_label="Оловянный слиток", ratio=2.5, stock=0},
-        {input={name="ThermalFoundation:Ore", damage=3}, output={name="ThermalFoundation:material", damage=67}, in_label="Свинцовая руда", out_label="Свинцовый слиток", ratio=2.5, stock=0},
-        {input={name="ThermalFoundation:Ore", damage=4}, output={name="ThermalFoundation:material", damage=68}, in_label="Никелевая руда", out_label="Никелевый слиток", ratio=2.5, stock=0},
-        {input={name="minecraft:quartz_ore", damage=0}, output={name="minecraft:quartz", damage=0}, in_label="Кварцевая руда", out_label="Кварц", ratio=2.5, stock=0},
-        {input={name="minecraft:emerald_ore", damage=0}, output={name="minecraft:emerald", damage=0}, in_label="Изумрудная руда", out_label="Изумруд", ratio=2.5, stock=0},
-        {input={name="ThermalFoundation:Ore", damage=2}, output={name="IC2:item.itemIngotSilver", damage=0}, in_label="Серебряная руда", out_label="Серебряный слиток", ratio=2.5, stock=0},
-        {input={name="ThermalFoundation:Ore", damage=5}, output={name="ThermalFoundation:material", damage=69}, in_label="Платиновая руда", out_label="Платиновый слиток", ratio=2, stock=0},
-        {input={name="minecraft:lapis_ore", damage=0}, output={name="minecraft:dye", damage=4}, in_label="Лазуритовая руда", out_label="Лазурит", ratio=8, stock=0},
-        {input={name="DraconicEvolution:draconiumOre", damage=0}, output={name="DraconicEvolution:draconiumIngot", damage=0}, in_label="Дракониевая руда", out_label="Дракониевый слиток", ratio=2, stock=0},
-        {input={name="appliedenergistics2:tile.OreQuartz", damage=0}, output={name="appliedenergistics2:item.ItemMultiMaterial", damage=0}, in_label="Руда истинного кварца", out_label="Истинный кварц", ratio=2.5, stock=0},
-        {input={name="mcs_addons:tile.black_thorium", damage=0}, output={name="dwcity:Thorium_ingot", damage=0}, in_label="Тёмная ториевая", out_label="Торий", ratio=15, stock=0},
-        {input={name="mcs_addons:tile.black_draconium", damage=0}, output={name="DraconicEvolution:draconiumIngot", damage=0}, in_label="Тёмная дракониевая", out_label="Дракониевый слиток", ratio=60, stock=0},
-    }
-    saveTrades()
-end
-    local f = io.open("/home/trades.cfg", "r")
+local function saveTrades()
+    local f = io.open(TRADES_FILE, "w")
     if f then
-        local data = f:read("*a")
-        if data and data ~= "" then trades = serialization.unserialize(data) or {} end
+        f:write(serialization.serialize(trades))
         f:close()
     end
 end
 
-local function saveTrades()
-    local f = io.open("/home/trades.cfg", "w")
-    if f then f:write(serialization.serialize(trades)); f:close() end
+local function loadTrades()
+    local f = io.open(TRADES_FILE, "r")
+    if f then
+        local data = f:read("*a")
+        f:close()
+        local parsed = (data and data ~= "") and serialization.unserialize(data) or nil
+        if type(parsed) == "table" and #parsed > 0 then
+            trades = parsed
+            return
+        end
+    end
+
+    trades = cloneTable(DEFAULT_TRADES)
+    saveTrades()
 end
 
 local function refreshScreen()
-    if state == "main" then 
+    if state == "main" then
         gui.drawMain(trades, isChestFull)
     elseif string.match(state, "admin") and state ~= "admin_wait_scan" then
         local list = (state == "admin_trades") and trades or loadLogsLocal()
-        
+
         local _, h = component.gpu.getResolution()
         local isLogs = (state == "admin_logs")
         local perPage = isLogs and (h - 15) or math.floor((h - 15) / 2)
-        
+
         local maxPage = math.ceil(#list / perPage); if maxPage < 1 then maxPage = 1 end
         adminMaxPage = maxPage
         if adminPage > maxPage then adminPage = maxPage end
-        
+
         local pItems = {}
         for i = (adminPage - 1) * perPage + 1, math.min(adminPage * perPage, #list) do
             table.insert(pItems, {item = list[i], origIdx = (state == "admin_trades" and i or nil)})
         end
         gui.drawAdmin(state:gsub("admin_", ""), pItems, adminPage, maxPage)
-    elseif state == "admin_wait_scan" then 
+    elseif state == "admin_wait_scan" then
         gui.drawNotification(ed_data.title, ed_data.msg, ed_data.err)
-    elseif state == "editor" then 
+    elseif state == "editor" then
         gui.drawEditorModal(ed_data)
-    elseif state == "modal_msg" then 
-        gui.drawNotification(ed_data.title, ed_data.msg, ed_data.err) 
+    elseif state == "modal_msg" then
+        gui.drawNotification(ed_data.title, ed_data.msg, ed_data.err)
     end
 end
 
@@ -171,7 +184,7 @@ local stockTimer = 0
 -- =========================================================================
 local function obmenTick()
     local ev, _, arg1, arg2, arg3, arg4, arg5 = event.pull(0.05)
-    
+
     -- ПЕРЕХВАТЧИК ЗАКРЫТИЯ ПРИЛОЖЕНИЯ
     if ev == "interrupted" then
         if isAdminMode then
@@ -179,7 +192,7 @@ local function obmenTick()
             component.gpu.setForeground(0xFFFFFF)
             require("term").clear()
             print("Программа завершена администратором.")
-            error("ADMIN_EXIT") -- Генерируем кодовое слово для выхода
+            error("ADMIN_EXIT")
         else
             ed_data = {title="ОТКАЗ В ДОСТУПЕ", msg="Войдите как админ, чтобы закрыть!", err=true}
             state = "modal_msg"
@@ -187,33 +200,33 @@ local function obmenTick()
         end
         return
     end
-    
-    if not ev then 
+
+    if not ev then
         if state == "main" and me_ok then
             tickTimer = tickTimer + 0.05
-            if tickTimer >= 0.1 then 
+            if tickTimer >= 0.1 then
                 tickTimer = 0
                 local found, ok, msg, actual_out, t, input_qty = me.processOneExchange(trades)
-                
+
                 if found then
                     local needs_redraw = false
-                    
+
                     if ok then
-                        if isChestFull then 
+                        if isChestFull then
                             isChestFull = false
-                            needs_redraw = true 
+                            needs_redraw = true
                         end
-                        
+
                         t.stock = t.stock - actual_out
                         needs_redraw = true
-                        
+
                         if actual_out == (input_qty * t.ratio) then
                             writeLog("ОБМЕН", string.format("%d %s -> %d %s", input_qty, t.in_label, actual_out, t.out_label))
                         else
                             writeLog("ВНИМАНИЕ", string.format("Взято %d %s, выдано %d %s. %s", input_qty, t.in_label, actual_out, t.out_label, msg))
                         end
-                        
-                        last_err_msg = "" -- Сброс спам-фильтра
+
+                        last_err_msg = ""
                     else
                         local is_full_err = msg:match("забит") or msg:match("переполнен")
                         if is_full_err then
@@ -222,37 +235,33 @@ local function obmenTick()
                                 needs_redraw = true
                             end
                         end
-                        
-                        -- АНТИ-СПАМ ФИЛЬТР ЛОГОВ (пишем ошибку не чаще 1 раза в 10 сек)
+
                         if msg ~= last_err_msg or (computer.uptime() - last_err_time) > 10 then
                             writeLog("СБОЙ", string.format("Отмена для %s: %s", t.in_label, msg))
                             last_err_msg = msg
                             last_err_time = computer.uptime()
                         end
                     end
-                    
+
                     if needs_redraw then refreshScreen() end
                 end
             end
-            
+
             stockTimer = stockTimer + 0.05
             if stockTimer >= 5.0 then
                 stockTimer = 0
-                
-                -- Сохраняем старые данные для сравнения
+
                 local old_stocks = {}
                 for i, tr in ipairs(trades) do old_stocks[i] = tr.stock end
-                
+
                 pcall(me.updateStock, trades)
-                
+
                 local changed = false
-                
-                -- Проверяем, изменились ли цифры склада
+
                 for i, tr in ipairs(trades) do
                     if old_stocks[i] ~= tr.stock then changed = true; break end
                 end
-                
-                -- Проверяем, нужно ли показать/скрыть баннер, если никто ничего не кидает
+
                 if me_ok then
                     local ok_full, full = pcall(me.isOutputChestFull)
                     if ok_full and full ~= isChestFull then
@@ -260,9 +269,8 @@ local function obmenTick()
                         changed = true
                     end
                 end
-                
-                -- ПЕРЕРИСОВЫВАЕМ ЭКРАН ТОЛЬКО ЕСЛИ ЧТО-ТО ВИЗУАЛЬНО ПОМЕНЯЛОСЬ!
-                if changed then refreshScreen() end 
+
+                if changed then refreshScreen() end
             end
         end
     else
@@ -272,24 +280,24 @@ local function obmenTick()
                 computer.beep(1000, 0.05)
                 local player = arg4
                 local is_adm = (config.admins and config.admins[player])
-                
+
                 if action == "admin_login" then
                     if is_adm then isAdminMode = true; state = "admin_trades"; adminPage = 1; refreshScreen()
                     else ed_data = {title="ОШИБКА", msg="У вас нет прав администратора!", err=true}; state = "modal_msg"; refreshScreen() end
-                
+
                 elseif action == "close_admin" then isAdminMode = false; state = "main"; refreshScreen()
                 elseif action == "adm_trades" then state = "admin_trades"; adminPage = 1; refreshScreen()
                 elseif action == "adm_logs" then state = "admin_logs"; adminPage = 1; refreshScreen()
-                
+
                 elseif action == "adm_prev" then
                     if adminPage > 1 then adminPage = adminPage - 1; refreshScreen() end
                 elseif action == "adm_next" then
                     if adminPage < adminMaxPage then adminPage = adminPage + 1; refreshScreen() end
-                
+
                 elseif action == "adm_add" then
                     ed_data = {title="СКАНИРОВАНИЕ", msg="Положите руду в ЛЕВЫЙ сундук, а слиток - в ПРАВЫЙ", err=false}
                     state = "admin_wait_scan"; refreshScreen()
-                
+
                 elseif action == "close_modal" then
                     if state == "admin_wait_scan" then
                         local in_st, out_st = me.getScanItems()
@@ -305,7 +313,7 @@ local function obmenTick()
                         end
                         refreshScreen()
                     else state = isAdminMode and "admin_trades" or "main"; refreshScreen() end
-                
+
                 elseif state == "editor" then
                     if action == "focus_in" then ed_data.focus = "in_label"; refreshScreen()
                     elseif action == "focus_out" then ed_data.focus = "out_label"; refreshScreen()
@@ -347,16 +355,15 @@ end
 while true do
     local ok, err = pcall(obmenTick)
     if not ok then
-        -- ПРОПУСКАЕМ АДМИНА В КОНСОЛЬ:
         if tostring(err):match("ADMIN_EXIT") then break end
-        
+
         local f = io.open("/home/obmen_crash.log", "a")
-        if f then 
+        if f then
             f:write(os.date("%Y-%m-%d %H:%M:%S") .. " | FATAL CRASH: " .. tostring(err) .. "\n")
-            f:close() 
+            f:close()
         end
-        
+
         os.sleep(3)
-        computer.shutdown(true) 
+        computer.shutdown(true)
     end
 end
