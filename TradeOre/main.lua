@@ -92,6 +92,31 @@ local function writeLog(action, details)
 end
 
 local function loadTrades()
+    -- === Стартовые обмены (если файл пустой) ===
+if #trades == 0 then
+    trades = {
+        {input={name="IC2:copperOre", damage=0}, output={name="IC2:item.itemIngotCopper", damage=0}, in_label="Медная руда", out_label="Медный слиток", ratio=2.5, stock=0},
+        {input={name="minecraft:redstone_ore", damage=0}, output={name="minecraft:redstone", damage=0}, in_label="Красная руда", out_label="Красная пыль", ratio=8, stock=0},
+        {input={name="minecraft:gold_ore", damage=0}, output={name="minecraft:gold_ingot", damage=0}, in_label="Золотая руда", out_label="Золотой слиток", ratio=2.5, stock=0},
+        {input={name="minecraft:iron_ore", damage=0}, output={name="minecraft:iron_ingot", damage=0}, in_label="Железная руда", out_label="Железный слиток", ratio=2.5, stock=0},
+        {input={name="minecraft:diamond_ore", damage=0}, output={name="minecraft:diamond", damage=0}, in_label="Алмазная руда", out_label="Алмаз", ratio=2.5, stock=0},
+        {input={name="minecraft:coal_ore", damage=0}, output={name="minecraft:coal", damage=0}, in_label="Угольная руда", out_label="Уголь", ratio=2.5, stock=0},
+        {input={name="dwcity:Thorium_ore", damage=0}, output={name="dwcity:Thorium_ingot", damage=0}, in_label="Ториевая руда", out_label="Ториевый слиток", ratio=2, stock=0},
+        {input={name="IC2:tinOre", damage=0}, output={name="IC2:item.itemIngotTin", damage=0}, in_label="Оловянная руда", out_label="Оловянный слиток", ratio=2.5, stock=0},
+        {input={name="ThermalFoundation:Ore", damage=3}, output={name="ThermalFoundation:material", damage=67}, in_label="Свинцовая руда", out_label="Свинцовый слиток", ratio=2.5, stock=0},
+        {input={name="ThermalFoundation:Ore", damage=4}, output={name="ThermalFoundation:material", damage=68}, in_label="Никелевая руда", out_label="Никелевый слиток", ratio=2.5, stock=0},
+        {input={name="minecraft:quartz_ore", damage=0}, output={name="minecraft:quartz", damage=0}, in_label="Кварцевая руда", out_label="Кварц", ratio=2.5, stock=0},
+        {input={name="minecraft:emerald_ore", damage=0}, output={name="minecraft:emerald", damage=0}, in_label="Изумрудная руда", out_label="Изумруд", ratio=2.5, stock=0},
+        {input={name="ThermalFoundation:Ore", damage=2}, output={name="IC2:item.itemIngotSilver", damage=0}, in_label="Серебряная руда", out_label="Серебряный слиток", ratio=2.5, stock=0},
+        {input={name="ThermalFoundation:Ore", damage=5}, output={name="ThermalFoundation:material", damage=69}, in_label="Платиновая руда", out_label="Платиновый слиток", ratio=2, stock=0},
+        {input={name="minecraft:lapis_ore", damage=0}, output={name="minecraft:dye", damage=4}, in_label="Лазуритовая руда", out_label="Лазурит", ratio=8, stock=0},
+        {input={name="DraconicEvolution:draconiumOre", damage=0}, output={name="DraconicEvolution:draconiumIngot", damage=0}, in_label="Дракониевая руда", out_label="Дракониевый слиток", ratio=2, stock=0},
+        {input={name="appliedenergistics2:tile.OreQuartz", damage=0}, output={name="appliedenergistics2:item.ItemMultiMaterial", damage=0}, in_label="Руда истинного кварца", out_label="Истинный кварц", ratio=2.5, stock=0},
+        {input={name="mcs_addons:tile.black_thorium", damage=0}, output={name="dwcity:Thorium_ingot", damage=0}, in_label="Тёмная ториевая", out_label="Торий", ratio=15, stock=0},
+        {input={name="mcs_addons:tile.black_draconium", damage=0}, output={name="DraconicEvolution:draconiumIngot", damage=0}, in_label="Тёмная дракониевая", out_label="Дракониевый слиток", ratio=60, stock=0},
+    }
+    saveTrades()
+end
     local f = io.open("/home/trades.cfg", "r")
     if f then
         local data = f:read("*a")
